@@ -10,6 +10,7 @@ import { ChecklistSection } from "@/components/TradeChecklist";
 import { checklistFrom, scoreChecklist, instrumentOf, reshapeChecklist, appliesTo } from "@/lib/tradeChecklist";
 import { legsOf, positionOf } from "@/lib/tradeLegs";
 import TradeScreenshots from "@/components/TradeScreenshots";
+import SetupPicker from "@/components/SetupPicker";
 
 const today = () => new Date(Date.now() + 19800 * 1000).toISOString().slice(0, 10);
 const inr = (n, d = 0) => `₹${Math.abs(n).toLocaleString("en-IN", { maximumFractionDigits: d })}`;
@@ -17,19 +18,6 @@ const blankLeg = (kind, qty = "") => ({ id: `l${Date.now().toString(36)}${Math.r
 
 const SEGMENTS = ["Equity – delivery", "Equity – intraday", "Futures", "Options"];
 const TIMEFRAMES = ["Intraday", "Swing (days)", "Positional (weeks+)"];
-const SETUP_SUGGESTIONS = [
-  "Trendline breakout",
-  "Pocket pivot",
-  "Shakeout",
-  "IPO base",
-  "Personal learning",
-  "Odds-ranked pick",
-  "Trading Suggestion",
-  "Breakout",
-  "Pullback to MA",
-  "Gap up",
-  "Reversal",
-];
 
 const field = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
 
@@ -111,7 +99,7 @@ export function blankTrade() {
   };
 }
 
-export default function TradeForm({ initial, onSave, onDelete, onClose, template, onAddToTemplate, onManageChecklist, capital }) {
+export default function TradeForm({ initial, onSave, onDelete, onClose, template, onAddToTemplate, onManageChecklist, capital, setups = [] }) {
   const [t, setT] = useState(() => ({
     ...blankTrade(),
     ...initial,
@@ -383,8 +371,7 @@ export default function TradeForm({ initial, onSave, onDelete, onClose, template
           <p className="text-[11px] font-semibold mb-2" style={{ color: "var(--text-muted)" }}>REVIEW</p>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
             <F label="Setup">
-              <input list="journal-setups" value={t.setup} onChange={set("setup")} className={inputCls} style={field} placeholder="e.g. Pocket pivot" />
-              <datalist id="journal-setups">{SETUP_SUGGESTIONS.map((s) => <option key={s} value={s} />)}</datalist>
+              <SetupPicker value={t.setup} onChange={(v) => setT((p) => ({ ...p, setup: v }))} setups={setups} />
             </F>
             <F label="Timeframe">
               <select value={t.timeframe} onChange={set("timeframe")} className={inputCls} style={field}>{TIMEFRAMES.map((s) => <option key={s}>{s}</option>)}</select>

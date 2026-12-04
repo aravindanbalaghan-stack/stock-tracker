@@ -8,6 +8,7 @@
 
 import { useMemo, useState } from "react";
 import { parseQuickNote, describeParse } from "@/lib/quickNote";
+import { setupsFrom } from "@/components/SetupPicker";
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -16,7 +17,8 @@ export default function QuickCapture({ trades, onSaveTrade }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
 
-  const parsed = useMemo(() => (text.trim() ? parseQuickNote(text) : null), [text]);
+  const mySetups = useMemo(() => setupsFrom(trades).map((s) => s.name), [trades]);
+  const parsed = useMemo(() => (text.trim() ? parseQuickNote(text, mySetups) : null), [text, mySetups]);
   const chips = parsed ? describeParse(parsed) : [];
   const openMatch =
     parsed?.kind === "exit" && parsed.symbol

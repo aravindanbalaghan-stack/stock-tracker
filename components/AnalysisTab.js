@@ -544,7 +544,6 @@ export default function AnalysisTab({ onAddToWatchlist, watchlistSymbols = [] })
           entryPrice: idea.entry || undefined,
           stopLoss: idea.stop || undefined,
           target: idea.target || undefined,
-          setup: idea.setup,
           timeframe: idea.timeframe,
           entryDate: todayIST(),
           entryReason: idea.thesis,

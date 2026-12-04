@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScreenHeader, SectionTitle, Panel, ErrorState, LoadingState } from "@/components/ui/Chrome";
 import TradeForm from "@/components/TradeForm";
+import { setupsFrom } from "@/components/SetupPicker";
 import { QualityBadge, ChecklistManager, gradeScale } from "@/components/TradeChecklist";
 import QuickCapture from "@/components/QuickCapture";
 import JournalCapital from "@/components/JournalCapital";
@@ -199,6 +200,8 @@ export default function JournalTab() {
 
   const start = periodStart(period);
   const enriched = useMemo(() => (trades ?? []).map((t) => enrich(t, marks)), [trades, marks]);
+  // Your own setups (from every trade you've logged) for the Setup field.
+  const mySetups = useMemo(() => setupsFrom(trades), [trades]);
   const isPaperBook = book === "paper";
   const bookTrades = useMemo(() => enriched.filter((t) => !!t.paper === isPaperBook), [enriched, isPaperBook]);
   const counts = { real: enriched.filter((t) => !t.paper && t.status !== "Draft").length, paper: enriched.filter((t) => t.paper && t.status !== "Draft").length };
@@ -359,7 +362,7 @@ export default function JournalTab() {
               <div className="grid gap-2 md:grid-cols-2">
                 {drafts.map((d) => {
                   const first = d.quickNotes?.[0];
-                  const chips = first ? describeParse(parseQuickNote(first.text)) : [];
+                  const chips = first ? describeParse(parseQuickNote(first.text, mySetups.map((s) => s.name))) : [];
                   return (
                     <div key={d.id} className="rounded-[var(--radius)] border p-3 flex flex-col gap-2" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
                       <p className="text-[10px] font-mono" style={{ color: "var(--text-faint)" }}>
@@ -669,6 +672,7 @@ export default function JournalTab() {
           onClose={() => setEditing(null)}
           template={checklist}
           capital={capital}
+          setups={mySetups}
           onAddToTemplate={addToChecklist}
           onManageChecklist={() => setManaging(true)}
         />
