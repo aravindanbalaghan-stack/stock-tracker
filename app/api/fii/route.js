@@ -1,6 +1,7 @@
 import { serveCached } from "@/lib/precompute";
 import { refreshAll, loadStored, loadDeals, cashView, oiView, sectorView, dealViews, expiryFlags } from "@/lib/fii";
 import { getResolvedSectorList } from "@/lib/sectorOverrides";
+import { expectedSession } from "@/lib/precompute";
 
 // FII / DII tab: cash flows, derivatives positioning, NSDL sector flows and
 // FII / DII bulk-block deals. Refreshed by the nightly precompute run (and on
@@ -27,15 +28,27 @@ async function compute() {
 
   const allDates = [...new Set([...Object.keys(stored.cash), ...Object.keys(stored.oi), ...Object.keys(stored.idx)])];
   const expiry = expiryFlags(allDates, stored.holidays);
-  const cash = cashView(stored.cash, stored.idx, expiry);
+  const sessions = [...new Set([...Object.keys(stored.idx), ...Object.keys(stored.oi)])];
+  const cash = cashView(stored.cash, stored.idx, expiry, sessions);
   const oi = oiView(stored.oi, stored.idx, expiry);
   const sectors = sectorView(stored.sectors);
   const windows = Object.fromEntries(WINDOWS.map((w) => [w.id, dealViews(deals.filter((x) => x.d >= since(w.days)), sectorOf)]));
   const recent = [...deals].sort((a, b) => (a.d < b.d ? 1 : -1)).slice(0, 60).map((x) => ({ ...x, sector: sectorOf(x.s) }));
-  const asOf = [cash.latest?.date, oi.latest?.date, deals.reduce((m, x) => (x.d > m ? x.d : m), "")].filter(Boolean).sort().at(-1) ?? null;
+  // Dated by the OLDEST of the two daily sources, not the newest: a view
+  // whose cash figure is behind isn't up to date just because the OI file
+  // arrived — and while either is behind the latest session it isn't
+  // cached, so the next open fetches again.
+  const expected = await expectedSession().catch(() => null);
+  const cashDate = cash.latest?.date ?? null;
+  const oiDate = oi.latest?.date ?? null;
+  const asOf = [cashDate, oiDate].filter(Boolean).sort()[0] ?? null;
+  const behind = expected ? { cash: !cashDate || cashDate < expected, oi: !oiDate || oiDate < expected } : { cash: false, oi: false };
 
   return Response.json({
     asOf,
+    expected,
+    behind,
+    incomplete: behind.cash || behind.oi,
     cash,
     oi,
     sectors,
@@ -45,5 +58,5 @@ async function compute() {
 }
 
 export async function GET(request) {
-  return serveCached(request, { name: "fii-v2", vary: [], cacheable: () => true }, compute);
+  return serveCached(request, { name: "fii-v3", fresh: true, vary: [], cacheable: () => true }, compute);
 }

@@ -255,7 +255,7 @@ function FlowsView({ data }) {
               label={`Since tracking began · ${s.sessions} session${s.sessions === 1 ? "" : "s"}`}
               value={crore(s.fii)}
               color={tone(s.fii)}
-              sub={`FII since ${shortDate(s.from)} · DII ${crore(s.dii)}`}
+              sub={`FII since ${shortDate(s.from)} · DII ${crore(s.dii)}${c.missing?.length ? ` · ${c.missing.length} day${c.missing.length === 1 ? "" : "s"} not captured` : ""}`}
             />
           ) : (
             <Tile label="FII this month" value={crore(c.mtd.fii)} color={tone(c.mtd.fii)} sub={`DII ${crore(c.mtd.dii)} · last 5 sessions FII ${crore(c.last5.fii)}`} />
@@ -273,6 +273,20 @@ function FlowsView({ data }) {
             NSE&apos;s FII/DII cash figures haven&apos;t been fetched yet — they&apos;re picked up after the close.
           </p>
         </Panel>
+      )}
+      {data.behind?.cash && (
+        <p className="text-xs rounded-[var(--radius-sm)] px-3 py-2 -mt-3" style={{ background: "var(--loss-dim)", color: "var(--loss)" }}>
+          ⚠ NSE&apos;s FII/DII cash figure for {shortDate(data.expected)}{" "}isn&apos;t in Panel yet
+          {l ? ` — the figures above are for ${shortDate(l.date)}, the latest one captured` : ""}. NSE usually publishes it by 7 pm; this tab
+          fetches it again each time you open it until it arrives.
+        </p>
+      )}
+      {c.missing?.length > 0 && (
+        <p className="text-xs rounded-[var(--radius-sm)] px-3 py-2 -mt-3" style={{ background: "var(--surface-2)", color: "var(--tier-mid)" }}>
+          {c.missing.length} session{c.missing.length === 1 ? "" : "s"} missing from the cash history ({c.missing.slice(-6).map(shortDate).join(", ")}
+          {c.missing.length > 6 ? "…" : ""}): NSE only serves the latest day&apos;s figure, and nothing captured it before the next day replaced it.
+          Totals and the streak leave those days out. A daily capture now runs at 9 pm on its own, so this won&apos;t recur.
+        </p>
       )}
       {l?.expiry && (
         <p className="text-xs rounded-[var(--radius-sm)] px-3 py-2 -mt-3" style={{ background: "var(--surface-2)", color: "var(--tier-mid)" }}>
@@ -315,7 +329,21 @@ function FlowsView({ data }) {
                 </tr>
               </thead>
               <tbody>
-                {[...c.days].reverse().slice(0, 40).map((d) => (
+                {[...(c.rows ?? c.days)].reverse().slice(0, 40).map((d) =>
+                  d.missing ? (
+                    <tr key={d.date} className="border-b last:border-b-0 text-right" style={{ borderColor: "var(--border)", background: "var(--hover-soft)" }}>
+                      <td className="py-2 pl-4 pr-2 text-left whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                        {d.date}
+                        <ExpiryTag kind={d.expiry} />
+                      </td>
+                      <td colSpan={3} className="py-2 px-2 text-center font-sans text-[11px]" style={{ color: "var(--tier-mid)" }}>
+                        cash figure not captured
+                      </td>
+                      <Mkt nifty={d.nifty} vix={d.vix} />
+                      <td className="py-2 px-2">—</td>
+                      <td className="py-2 px-2 pr-4">—</td>
+                    </tr>
+                  ) : (
                   <tr key={d.date} className="border-b last:border-b-0 text-right" style={{ borderColor: "var(--border)" }}>
                     <td className="py-2 pl-4 pr-2 text-left whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
                       {d.date}
@@ -328,7 +356,8 @@ function FlowsView({ data }) {
                     <td className="py-2 px-2" style={{ color: "var(--text-muted)" }}>{crore(d.fii?.buy, { sign: false })}</td>
                     <td className="py-2 px-2 pr-4" style={{ color: "var(--text-muted)" }}>{crore(d.fii?.sell, { sign: false })}</td>
                   </tr>
-                ))}
+                  )
+                )}
               </tbody>
             </table>
           </TableFrame>
@@ -737,7 +766,11 @@ export default function FiiTab() {
     <div>
       <ScreenHeader
         title="FII / DII"
-        meta={data?.asOf ? `Foreign and domestic institutions · data to ${data.asOf}${data._cache?.stale ? " · refreshing" : ""}` : "Foreign and domestic institutions — flows, sectors and the stocks they trade"}
+        meta={
+          data?.asOf
+            ? `Foreign and domestic institutions · cash to ${data.cash?.latest?.date ?? "—"} · derivatives to ${data.oi?.latest?.date ?? "—"}`
+            : "Foreign and domestic institutions — flows, sectors and the stocks they trade"
+        }
         actions={
           (view === "stocks" || view === "sectors") && windows.length > 0 ? (
             <div className="flex items-center gap-2">
