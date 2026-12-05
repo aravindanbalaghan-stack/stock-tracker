@@ -9,7 +9,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 const field = { background: "var(--surface-2)", borderColor: "var(--border)", color: "var(--text)" };
 
-export default function SetupPicker({ value, onChange, setups = [] }) {
+export default function SetupPicker({ value, onChange, setups = [], noun = "setup", countNoun = "trade", firstHint = "Type a setup, e.g. Base breakout" }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const boxRef = useRef(null);
@@ -66,7 +66,7 @@ export default function SetupPicker({ value, onChange, setups = [] }) {
         }}
         className="rounded px-2 py-1.5 text-sm outline-none border w-full"
         style={field}
-        placeholder={setups.length ? "Pick or type a new one" : "Type a setup, e.g. Base breakout"}
+        placeholder={setups.length ? "Pick or type a new one" : firstHint}
         role="combobox"
         aria-expanded={open}
         aria-controls={listId}
@@ -94,12 +94,12 @@ export default function SetupPicker({ value, onChange, setups = [] }) {
               style={{ background: i === active ? "var(--hover)" : undefined, color: r.kind === "new" ? "var(--accent)" : "var(--text)" }}
             >
               {r.kind === "new" ? (
-                <span>+ Add “{r.name}” as a new setup</span>
+                <span>+ Add “{r.name}” as a new {noun}</span>
               ) : (
                 <>
                   <span>{r.name}</span>
                   <span className="text-[10px]" style={{ color: "var(--text-faint)" }}>
-                    {r.count} trade{r.count === 1 ? "" : "s"}
+                    {r.count} {countNoun}{r.count === 1 ? "" : "s"}
                   </span>
                 </>
               )}
@@ -107,7 +107,7 @@ export default function SetupPicker({ value, onChange, setups = [] }) {
           ))}
           {!rows.length && (
             <li className="px-2.5 py-1.5 text-[11px]" style={{ color: "var(--text-faint)" }}>
-              No setups yet — type one. It&apos;ll be here next time.
+              No {noun}s yet — type one. It&apos;ll be here next time.
             </li>
           )}
         </ul>

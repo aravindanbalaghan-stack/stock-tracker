@@ -25,6 +25,7 @@ import { readIdentityCookie } from "@/lib/identity";
 import ChangePassword from "@/components/ChangePassword";
 import DataStatus from "@/components/DataStatus";
 import JournalTab from "@/components/JournalTab";
+import IdeasTab from "@/components/IdeasTab";
 import AnalysisTab from "@/components/AnalysisTab";
 import StockDataTab from "@/components/StockDataTab";
 import { marketIsOpen } from "@/lib/marketHours";
@@ -443,6 +444,7 @@ function PageInner() {
         )}
         {activeTab === "sectors" && <SectorManagerTab />}
         {activeTab === "journal" && <JournalTab />}
+        {activeTab === "ideas" && <IdeasTab />}
         {activeTab === "analysis" && <AnalysisTab onAddToWatchlist={handleAdd} watchlistSymbols={symbols} />}
         {activeTab === "data" && <StockDataTab />}
         {activeTab === "trading" && <TradingSuggestionsTab onAddToWatchlist={handleAdd} watchlistSymbols={symbols} />}
