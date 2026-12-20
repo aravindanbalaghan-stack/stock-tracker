@@ -11,36 +11,16 @@ import { SubNav } from "@/components/ui/Chrome";
 import { useEffect } from "react";
 import { usePersistentState } from "@/lib/usePersistentState";
 import { VIEW_EVENT } from "@/lib/navigation";
-import {
-  SCREENS,
-  CONFLUENCE_SCREEN,
-  CONFLUENCE_DEF,
-  MAIN_SCREEN_IDS,
-  ARCHIVE_SCREEN_IDS,
-} from "@/lib/screens";
+import { CADENCES, ARCHIVE_SCREEN_IDS, viewLabel, cadenceOf } from "@/lib/screens";
 
-// Front row: the five screens in active use plus the Odds-ranked picks.
-// Everything else moved to Archive — still working, just out of the way.
-const MAIN_VIEWS = [
-  ...MAIN_SCREEN_IDS.map((id) => ({ id, label: SCREENS[id].label })),
-  { id: "picks", label: "Odds-ranked picks" },
-  { id: "custom", label: "Build your own" },
-  { id: "scorecard", label: "Scorecard" },
-  { id: "archive", label: "Archive" },
-];
+// Three tabs, grouped by how often each screener needs checking:
+// Daily, Weekly and Monthly (see CADENCES in lib/screens.js).
+const CADENCE_TABS = CADENCES.map((c) => ({ id: c.id, label: c.label }));
+const VIEWS_BY_CADENCE = Object.fromEntries(
+  CADENCES.map((c) => [c.id, c.views.map((id) => ({ id, label: viewLabel(id) }))])
+);
 
-const ARCHIVE_VIEWS = [
-  { id: "breakouts", label: "Breakouts" },
-  { id: "wma", label: "30WMA watch" },
-  ...ARCHIVE_SCREEN_IDS.map((id) => ({ id, label: SCREENS[id].label })),
-  { id: CONFLUENCE_SCREEN, label: CONFLUENCE_DEF.label },
-  { id: "lookback", label: "Lookback (10d)" },
-];
-
-const MAIN_IDS = MAIN_VIEWS.map((v) => v.id);
-const ARCHIVE_IDS = ARCHIVE_VIEWS.map((v) => v.id);
-
-function View({ view, archived, onAddToWatchlist, watchlistSymbols, onOpenDetail }) {
+function View({ view, onAddToWatchlist, watchlistSymbols, onOpenDetail }) {
   if (view === "breakouts") return <BreakoutsTab onAddToWatchlist={onAddToWatchlist} watchlistSymbols={watchlistSymbols} />;
   if (view === "wma") return <WmaScreenTab />;
   if (view === "lookback") return <LookbackTab onAddToWatchlist={onAddToWatchlist} watchlistSymbols={watchlistSymbols} />;
@@ -51,7 +31,9 @@ function View({ view, archived, onAddToWatchlist, watchlistSymbols, onOpenDetail
     <ScreenerTab
       key={view}
       screen={view}
-      archived={archived}
+      // The screens that used to live under Archive keep their original
+      // column set (no Turnover column).
+      archived={ARCHIVE_SCREEN_IDS.includes(view)}
       onAddToWatchlist={onAddToWatchlist}
       watchlistSymbols={watchlistSymbols}
       onOpenDetail={onOpenDetail}
@@ -60,11 +42,15 @@ function View({ view, archived, onAddToWatchlist, watchlistSymbols, onOpenDetail
 }
 
 export default function ScreenersScreen({ onAddToWatchlist, watchlistSymbols, onOpenDetail }) {
-  const [stored, setView] = usePersistentState("screeners.view", MAIN_SCREEN_IDS[0]);
-  const [storedArchive, setArchiveView] = usePersistentState("screeners.archiveView", "breakouts");
-  // A view id saved before the reshuffle may no longer be in the front row.
-  const view = MAIN_IDS.includes(stored) ? stored : MAIN_SCREEN_IDS[0];
-  const archiveView = ARCHIVE_IDS.includes(storedArchive) ? storedArchive : "breakouts";
+  const [storedCadence, setCadence] = usePersistentState("screeners.cadence", "daily");
+  const [storedViews, setStoredViews] = usePersistentState("screeners.viewByCadence", {});
+  // Ids saved before the reshuffle may no longer exist — fall back to the
+  // first view of the cadence.
+  const cadence = VIEWS_BY_CADENCE[storedCadence] ? storedCadence : "daily";
+  const items = VIEWS_BY_CADENCE[cadence];
+  const saved = storedViews?.[cadence];
+  const view = items.some((v) => v.id === saved) ? saved : items[0].id;
+  const setView = (id) => setStoredViews((prev) => ({ ...(prev ?? {}), [cadence]: id }));
   const props = { onAddToWatchlist, watchlistSymbols, onOpenDetail };
 
   // ⌘K "jump to screener" while this tab is already open.
@@ -72,29 +58,24 @@ export default function ScreenersScreen({ onAddToWatchlist, watchlistSymbols, on
     function onView(e) {
       const sv = e.detail;
       if (sv?.tab !== "screeners") return;
-      setView(sv.view);
-      if (sv.archiveView) setArchiveView(sv.archiveView);
+      const c = sv.cadence ?? cadenceOf(sv.view);
+      if (!c) return;
+      setCadence(c);
+      setStoredViews((prev) => ({ ...(prev ?? {}), [c]: sv.view }));
     }
     window.addEventListener(VIEW_EVENT, onView);
     return () => window.removeEventListener(VIEW_EVENT, onView);
-  }, [setView, setArchiveView]);
+  }, [setCadence, setStoredViews]);
 
   return (
     <div>
-      <div className="mb-4 overflow-x-auto">
-        <SubNav items={MAIN_VIEWS} active={view} onChange={setView} />
+      <div className="mb-3 overflow-x-auto">
+        <SubNav items={CADENCE_TABS} active={cadence} onChange={setCadence} />
       </div>
-
-      {view === "archive" ? (
-        <>
-          <div className="mb-4 overflow-x-auto">
-            <SubNav items={ARCHIVE_VIEWS} active={archiveView} onChange={setArchiveView} />
-          </div>
-          <View key={`archive-${archiveView}`} view={archiveView} archived {...props} />
-        </>
-      ) : (
-        <View key={view} view={view} archived={false} {...props} />
-      )}
+      <div className="mb-4 overflow-x-auto">
+        <SubNav items={items} active={view} onChange={setView} />
+      </div>
+      <View key={view} view={view} {...props} />
     </div>
   );
 }

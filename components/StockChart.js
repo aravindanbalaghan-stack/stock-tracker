@@ -37,6 +37,7 @@ const SCREEN_CODE = {
   "base-breakout": "BB",
   "ath-breakout": "ATH",
   "breakout-retest": "RT",
+  "follow-through": "FT",
   "range-reversal": "RR",
   "monthly-breakout": "MB",
   "personal-learning": "PL",

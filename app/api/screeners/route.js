@@ -961,6 +961,15 @@ async function runChartSetupScreen({ screen, days, universe, asOfCutoff, isLive,
         `Closed above the ₹${fmt2(hit.level)} high set in the week of ${hit.levelWeekOf} — ${hit.weeksSinceHigh} weeks old` +
         `${hit.fullHistory ? ", the highest in all the data" : ", the highest in 3 years"} — in the week of ${hit.breakoutWeekOf} ` +
         `on ${hit.volMult}× volume, out of a ${hit.baseDepthPct}% deep base. 30-week MA rising (${hit.maSlopePct}% over 4 weeks).`;
+    } else if (screen === "follow-through") {
+      row.reason =
+        `Broke above the ${CS.followThrough.highLookback}-week high ₹${fmt2(hit.recentHigh)} in the week of ${hit.breakoutWeekOf} on ${hit.volMult}× volume ` +
+        `(candle high ₹${fmt2(hit.level)}). ` +
+        `${hit.followCandles === 1 ? "The next week" : "Two weeks later"} (${hit.followWeekOf}) closed above that high at ₹${fmt2(hit.followClose)} — follow-through, Entry 1. ` +
+        (hit.retestWeekOf
+          ? `Retested it in the week of ${hit.retestWeekOf}: low ₹${fmt2(hit.retestLow)}, closed ₹${fmt2(hit.retestClose)} — Entry 2. `
+          : "No retest of the breakout high yet. ") +
+        `Stop under the breakout candle's low ₹${fmt2(hit.stop)}.`;
     } else {
       row.reason =
         `${hit.breakoutKind === "ath" ? "ATH" : "Base"} breakout through ₹${fmt2(hit.level)} in the week of ${hit.breakoutWeekOf}, ` +
@@ -981,7 +990,7 @@ async function runChartSetupScreen({ screen, days, universe, asOfCutoff, isLive,
   }
 
   rows.sort((a, b) => a.csStatusRank - b.csStatusRank || (b.csVolMult ?? 0) - (a.csVolMult ?? 0));
-  if (screen === "breakout-retest") {
+  if (screen === "breakout-retest" || screen === "follow-through") {
     rows.sort((a, b) => a.csStatusRank - b.csStatusRank || Math.abs(a.extensionPct ?? 0) - Math.abs(b.extensionPct ?? 0));
   }
 

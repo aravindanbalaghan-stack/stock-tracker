@@ -464,6 +464,16 @@ function ChartSetupPanel({ screen, row }) {
           ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
           ["Stop", `₹${fmt(c.stop)}`, "Higher of the 30-week MA and 8% under the old high"],
         ]
+      : screen === "follow-through"
+      ? [
+          ["Breakout candle", `wk of ${c.breakoutWeekOf}`, `closed ₹${fmt(c.breakoutClose)} over the 20-week high ₹${fmt(c.recentHigh)} · ${c.volMult}× volume`],
+          ["Breakout high", `₹${fmt(c.level)}`, `close ${c.extensionPct > 0 ? "+" : ""}${c.extensionPct}% from it`],
+          ["Entry 1 · follow-through", `₹${fmt(c.followClose)}`, `wk of ${c.followWeekOf} · ${c.followCandles} candle${c.followCandles === 1 ? "" : "s"} after${c.followVolMult != null ? ` · ${c.followVolMult}× volume` : ""}`],
+          ["Entry 2 · retest", c.retestWeekOf ? `low ₹${fmt(c.retestLow)}` : "Not yet", c.retestWeekOf ? `wk of ${c.retestWeekOf} · closed ₹${fmt(c.retestClose)}` : `watch for a dip to ₹${fmt(c.level)} that holds`],
+          ma,
+          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
+          ["Stop", `₹${fmt(c.stop)}`, "Under the breakout candle's low"],
+        ]
       : [
           ["Breakout", `₹${fmt(c.level)}`, `${c.breakoutKind === "ath" ? "ATH" : "Base"} breakout · wk of ${c.breakoutWeekOf} (${c.weeksSinceBreakout}w ago)`],
           ["Run-up", `+${c.runUpPct}%`, `to ₹${fmt(c.peak)} · wk of ${c.peakWeekOf}`],
@@ -997,6 +1007,8 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
             ? `No stock closed above a 3-year high (at least 26 weeks old) on 2× volume this week or last, as of ${data.asOf}.`
             : screen === "range-reversal"
             ? `No stock is bouncing off the floor of a multi-year monthly range with a fresh weekly 30-week MA reclaim, as of ${data.asOf}.`
+            : screen === "follow-through"
+            ? `No recent high-volume breakout has a follow-through close above its candle high (Entry 1) or a fresh retest of it (Entry 2), as of ${data.asOf}.`
             : screen === "breakout-retest"
             ? `No recent breakout has pulled back into its breakout level or the rising 30-week MA, as of ${data.asOf}.`
             : isTrendline
@@ -1181,6 +1193,8 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
                           ? "Spring = the low undercut the range floor before reversing. Support bounce = it held the floor"
                           : screen === "breakout-retest"
                           ? "Triggered = green week closing above last week's high. Bouncing = green, top half of the range. In zone = sitting on support"
+                          : screen === "follow-through"
+                          ? "Entry 1 = a close above the breakout candle's high within 2 candles. Entry 2 = a later dip back to that high that closed above it"
                           : "Which week the breakout close happened — this week's candle is provisional until Friday"
                       }
                     />
@@ -1197,11 +1211,11 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
                   )}
                   {isSetup && (
                     <SortableTh
-                      label={screen === "range-reversal" ? "Support" : screen === "breakout-retest" ? "Level" : "Breakout"}
+                      label={screen === "range-reversal" ? "Support" : screen === "breakout-retest" ? "Level" : screen === "follow-through" ? "Brk high" : "Breakout"}
                       sortKey="entryPrice"
                       sort={sort}
                       onSort={onSort}
-                      title={screen === "range-reversal" ? "The range floor (monthly), how far the close is above it, and the month of the low" : screen === "breakout-retest" ? "The old breakout level being retested, and how far the close is from it" : "The level cleared, and how far above it the close is"}
+                      title={screen === "range-reversal" ? "The range floor (monthly), how far the close is above it, and the month of the low" : screen === "follow-through" ? "The breakout candle's high (the level to close above and to retest), and how far the close is from it" : screen === "breakout-retest" ? "The old breakout level being retested, and how far the close is from it" : "The level cleared, and how far above it the close is"}
                     />
                   )}
                   {isSetup && (
