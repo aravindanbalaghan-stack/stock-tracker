@@ -31,12 +31,14 @@ import { resolveWideUniverse } from "@/lib/nifty500";
 import { fetchIndexOHLCV, fetchWeeklyOHLCVBatch, fetchMonthlyOHLCVBatch } from "@/lib/screenerIndicators";
 import { analyzeMonthlyBreakout, buildMonthly, MB } from "@/lib/monthlyBreakout";
 import { recordScreenSnapshot, getOccurrenceHistory } from "@/lib/screenerMembership";
-import { analyzePersonalLearning, PL } from "@/lib/personalLearning";
+import { analyzePersonalLearning, dedupeWeekly, PL } from "@/lib/personalLearning";
 import { pocketPivotStage1, pocketPivotStage2 } from "@/lib/pocketPivot";
 import { analyzeIpoBase, IPO_STATUS } from "@/lib/ipoBase";
 import { getIssuePrices } from "@/lib/ipoIssuePrices";
 import { shakeoutPrefilter, analyzeShakeout } from "@/lib/shakeout";
 import { analyzeTrendlineBreakout, TLB, TLB_STAGE_INFO } from "@/lib/trendlineBreakout";
+import { CS, CS_STATUS_INFO, CHART_SETUP_SCREENS, prepareSeries, analyzeChartSetup } from "@/lib/chartSetups";
+import { RR, RR_STATUS_INFO, analyzeWeeklyReversal, analyzeRangeReversal } from "@/lib/rangeReversal";
 
 export const dynamic = "force-dynamic";
 // Each screen fetches ~31 bhavcopy files (cached per-day for a week) and
@@ -902,6 +904,226 @@ async function runTrendlineBreakoutScreen({ days, universe, asOfCutoff, isLive, 
 }
 
 /**
+ * Chart setups — Base breakout, ATH breakout and Breakout retest tabs
+ * (lib/chartSetups.js), modelled on the BBOX weekly chart. Weekly bars only.
+ * They need a 3-year high, so they fetch 5 years of weekly bars rather than
+ * the 2 years the other weekly screens use; the three tabs share that one
+ * cached fetch (6 h), and the NIFTY 500 fetch Personal learning already makes.
+ */
+async function runChartSetupScreen({ screen, days, universe, asOfCutoff, isLive, recordMembership = false }) {
+  const latest = days[days.length - 1];
+  const resolved = await resolveWideUniverse(universe);
+  const bySymbol = new Map(universe.map((u) => [u.symbol, u]));
+  const inUniverse = resolved.symbols.map((s) => bySymbol.get(s)).filter(Boolean);
+
+  const [weekly, benchmark] = await Promise.all([
+    fetchWeeklyOHLCVBatch(
+      inUniverse.map((u) => u.symbol),
+      { concurrency: STAGE_WEEKLY_CONCURRENCY, range: CS.fetchRange }
+    ),
+    fetchIndexOHLCV(PL.benchmark.symbol).catch(() => null),
+  ]);
+  // RS is shown, not filtered, so a missing benchmark just blanks the column.
+  const benchByKey = benchmark?.bars?.length
+    ? new Map(toWeeklyBars(benchmark.bars.filter((b) => b.t <= asOfCutoff)).map((w) => [w.key, w.c]))
+    : null;
+
+  const rows = [];
+  for (const { symbol, series } of inUniverse) {
+    const raw = weekly.get(symbol);
+    if (!raw?.length) continue;
+    const bars = dedupeWeekly(raw.filter((b) => b.t <= asOfCutoff));
+    if (bars.length < CS.maWeeks + CS.maSlopeWeeks + 2) continue;
+    const hit = analyzeChartSetup(screen, prepareSeries(bars, benchByKey));
+    if (!hit) continue;
+
+    const row = baseRow(symbol, series);
+    const info = CS_STATUS_INFO[hit.status];
+    row.cs = hit;
+    row.csStatus = hit.status;
+    row.csStatusLabel = info.name;
+    row.csTone = info.tone;
+    row.csStatusRank = info.rank;
+    row.csRs = hit.rs;
+    row.wma30 = hit.ma30;
+    row.entryPrice = hit.level;
+    row.entryDate = hit.breakoutWeekOf;
+    row.extensionPct = hit.extensionPct ?? hit.distToLevelPct;
+    row.csVolMult = hit.volMult ?? hit.pullbackVolRatio;
+
+    if (screen === "base-breakout") {
+      row.reason =
+        `Closed above a ${hit.baseWeeks}-week base (ceiling ₹${fmt2(hit.level)}, tested ${hit.touches}×, ${hit.depthPct}% deep) ` +
+        `in the week of ${hit.breakoutWeekOf} on ${hit.volMult}× volume. 30-week MA ₹${fmt2(hit.ma30)} (${hit.maSlopePct}% over 4 weeks). ` +
+        `Older high ₹${fmt2(hit.overheadHigh)} is ${hit.roomToOverheadPct}% above. Stop under the base low ₹${fmt2(hit.baseLow)}.`;
+    } else if (screen === "ath-breakout") {
+      row.reason =
+        `Closed above the ₹${fmt2(hit.level)} high set in the week of ${hit.levelWeekOf} — ${hit.weeksSinceHigh} weeks old` +
+        `${hit.fullHistory ? ", the highest in all the data" : ", the highest in 3 years"} — in the week of ${hit.breakoutWeekOf} ` +
+        `on ${hit.volMult}× volume, out of a ${hit.baseDepthPct}% deep base. 30-week MA rising (${hit.maSlopePct}% over 4 weeks).`;
+    } else {
+      row.reason =
+        `${hit.breakoutKind === "ath" ? "ATH" : "Base"} breakout through ₹${fmt2(hit.level)} in the week of ${hit.breakoutWeekOf}, ` +
+        `ran ${hit.runUpPct}% to ₹${fmt2(hit.peak)}, then pulled back ${hit.pullbackPct}% to ₹${fmt2(hit.pullbackLow)} ` +
+        `onto the ${hit.support}${hit.pullbackVolRatio != null ? ` on ${hit.pullbackVolRatio}× the run-up's volume` : ""}. ` +
+        `Stop ₹${fmt2(hit.stop)}.`;
+    }
+    rows.push(row);
+  }
+
+  if (isLive) {
+    const progress = sessionProgress();
+    for (const row of rows) {
+      row.isLive = true;
+      row.deliveryIsPreviousSession = true;
+      row.projectedVolume = progress > 0.05 && row.volume != null ? Math.round(row.volume / progress) : null;
+    }
+  }
+
+  rows.sort((a, b) => a.csStatusRank - b.csStatusRank || (b.csVolMult ?? 0) - (a.csVolMult ?? 0));
+  if (screen === "breakout-retest") {
+    rows.sort((a, b) => a.csStatusRank - b.csStatusRank || Math.abs(a.extensionPct ?? 0) - Math.abs(b.extensionPct ?? 0));
+  }
+
+  if (recordMembership) {
+    try {
+      await recordScreenSnapshot(screen, latest.date, rows.map((r) => r.symbol));
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  const counts = rows.reduce((m, r) => ((m[r.csStatusLabel] = (m[r.csStatusLabel] ?? 0) + 1), m), {});
+  return {
+    screen,
+    label: SCREENS[screen].label,
+    description: SCREENS[screen].description,
+    asOf: latest.date,
+    windowFirstDate: days[0]?.date ?? null,
+    universeSize: universe.length,
+    stageUniverseSource: resolved.source,
+    stageWeeklyScanned: inUniverse.length,
+    resultCount: rows.length,
+    params: CS,
+    notes: [
+      resolved.sourceLabel,
+      rows.length ? `${Object.entries(counts).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ")}.` : "",
+      benchByKey ? "" : `Couldn't load ${PL.benchmark.label} from Yahoo, so the RS column is blank.`,
+    ].filter(Boolean),
+    rows,
+  };
+}
+
+/**
+ * Range reversal tab — a bounce off the floor of a multi-year range,
+ * confirmed on the monthly AND weekly chart (lib/rangeReversal.js).
+ * Two passes: the weekly checks first on the shared 5-year weekly fetch
+ * (same cache as the chart-setup tabs), then 10 years of monthly bars only
+ * for the stocks that pass — the month in progress rebuilt from NSE's daily
+ * files, as Monthly breakout does.
+ */
+async function runRangeReversalScreen({ days, universe, asOfCutoff, isLive, recordMembership = false }) {
+  const latest = days[days.length - 1];
+  const resolved = await resolveWideUniverse(universe);
+  const bySymbol = new Map(universe.map((u) => [u.symbol, u]));
+  const inUniverse = resolved.symbols.map((s) => bySymbol.get(s)).filter(Boolean);
+
+  const [weekly, benchmark] = await Promise.all([
+    fetchWeeklyOHLCVBatch(
+      inUniverse.map((u) => u.symbol),
+      { concurrency: STAGE_WEEKLY_CONCURRENCY, range: CS.fetchRange }
+    ),
+    fetchIndexOHLCV(PL.benchmark.symbol).catch(() => null),
+  ]);
+  const benchByKey = benchmark?.bars?.length
+    ? new Map(toWeeklyBars(benchmark.bars.filter((b) => b.t <= asOfCutoff)).map((w) => [w.key, w.c]))
+    : null;
+
+  // Pass 1 — weekly only (no support level yet).
+  const weeklyPass = [];
+  for (const u of inUniverse) {
+    const raw = weekly.get(u.symbol);
+    if (!raw?.length) continue;
+    const bars = dedupeWeekly(raw.filter((b) => b.t <= asOfCutoff));
+    if (analyzeWeeklyReversal(bars, null, null)) weeklyPass.push({ ...u, bars });
+  }
+
+  // Pass 2 — monthly range + the weekly low checked against its support.
+  const monthly = weeklyPass.length
+    ? await fetchMonthlyOHLCVBatch(weeklyPass.map((u) => u.symbol), { concurrency: 20 })
+    : new Map();
+  const rows = [];
+  for (const { symbol, series, bars } of weeklyPass) {
+    const built = buildMonthly(monthly.get(symbol), series, latest.date);
+    if (!built) continue;
+    const hit = analyzeRangeReversal({ months: [...built.completed, built.current], weekly: bars, benchByKey });
+    if (!hit) continue;
+
+    const row = baseRow(symbol, series);
+    const info = RR_STATUS_INFO[hit.status];
+    row.cs = hit;
+    row.csStatus = hit.status;
+    row.csStatusLabel = info.name;
+    row.csTone = info.tone;
+    row.csStatusRank = info.rank;
+    row.csRs = hit.rs;
+    row.csVolMult = hit.monthVolRatio;
+    row.wma30 = hit.ma30;
+    row.entryPrice = hit.support;
+    row.entryDate = hit.testMonth;
+    row.extensionPct = r2pct(row.close, hit.support);
+    row.reason =
+      `${hit.rangeMonths}-month range ₹${fmt2(hit.support)}–₹${fmt2(hit.resistance)} (${hit.depthPct}% deep, floor tested ${hit.supportTests}×, ` +
+      `top ${hit.resistanceTests}×). ${hit.spring ? `Undercut the floor by ${hit.undercutPct}% to` : "Came back to"} ₹${fmt2(hit.testLow)} in ${hit.testMonth}, ` +
+      `then ${hit.reversalInProgress ? "this month is" : `${hit.reversalMonth} was`} up ${hit.monthBounceFromLowPct}% off the low on ${hit.monthVolRatio}× monthly volume. ` +
+      `Weekly: back above the 30-week MA ₹${fmt2(hit.ma30)}${hit.weeksSinceReclaim === 0 ? " this week" : ` ${hit.weeksSinceReclaim}w ago`}, ` +
+      `${hit.volSpike}× volume spike. Midpoint ₹${fmt2(hit.mid)} (+${hit.upsideToMidPct}%), top +${hit.upsideToTopPct}%. Stop ₹${fmt2(hit.stop)}.`;
+    rows.push(row);
+  }
+
+  if (isLive) {
+    const progress = sessionProgress();
+    for (const row of rows) {
+      row.isLive = true;
+      row.deliveryIsPreviousSession = true;
+      row.projectedVolume = progress > 0.05 && row.volume != null ? Math.round(row.volume / progress) : null;
+    }
+  }
+  rows.sort((a, b) => a.csStatusRank - b.csStatusRank || (b.csVolMult ?? 0) - (a.csVolMult ?? 0));
+
+  if (recordMembership) {
+    try {
+      await recordScreenSnapshot("range-reversal", latest.date, rows.map((r) => r.symbol));
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  return {
+    screen: "range-reversal",
+    label: SCREENS["range-reversal"].label,
+    description: SCREENS["range-reversal"].description,
+    asOf: latest.date,
+    windowFirstDate: days[0]?.date ?? null,
+    universeSize: universe.length,
+    stageUniverseSource: resolved.source,
+    stageWeeklyScanned: inUniverse.length,
+    resultCount: rows.length,
+    params: RR,
+    notes: [
+      resolved.sourceLabel,
+      `${weeklyPass.length} passed the weekly checks (12%+ off an 8-week low, fresh 30-week MA reclaim, 2× volume week) and were checked against 10 years of monthly bars; ${rows.length} are bouncing off the floor of a long monthly range.`,
+      benchByKey ? "" : `Couldn't load ${PL.benchmark.label} from Yahoo, so the RS column is blank.`,
+    ].filter(Boolean),
+    rows,
+  };
+}
+
+function r2pct(a, b) {
+  return a && b ? Math.round((a / b - 1) * 10000) / 100 : null;
+}
+
+/**
  * Monthly breakout tab — closes above a monthly high that has stood for
  * 12+ months (lib/monthlyBreakout.js). Cheap bhavcopy pre-filter (near the
  * top of its recent range, liquid), then 10 years of monthly bars from
@@ -1140,6 +1362,16 @@ async function compute(request) {
 
     if (screen === "trendline-breakout") {
       const result = withSince(await runTrendlineBreakoutScreen({ days, universe, asOfCutoff, isLive, recordMembership }));
+      return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
+    }
+
+    if (screen === "range-reversal") {
+      const result = withSince(await runRangeReversalScreen({ days, universe, asOfCutoff, isLive, recordMembership }));
+      return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
+    }
+
+    if (CHART_SETUP_SCREENS.includes(screen)) {
+      const result = withSince(await runChartSetupScreen({ screen, days, universe, asOfCutoff, isLive, recordMembership }));
       return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
     }
 

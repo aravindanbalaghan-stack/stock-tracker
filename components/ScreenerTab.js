@@ -17,6 +17,7 @@ import { usePersistentState } from "@/lib/usePersistentState";
 import { PrevStageCell, StageChangesCell, InvalidationCell, StageJourneyPanel } from "@/components/StageJourney";
 import { fmt, fmtVolume, fmtTurnover, fmtCap } from "@/lib/format";
 import TableFrame from "@/components/ui/TableFrame";
+import { SETUP_TAB_SCREENS } from "@/lib/chartSetups";
 
 function todayIST() {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -422,6 +423,76 @@ function TrendlineBreakoutPanel({ row }) {
   );
 }
 
+// Base breakout / ATH breakout / Breakout retest tabs: the levels behind a
+// match, in the order you'd read them off the weekly chart.
+function ChartSetupPanel({ screen, row }) {
+  const c = row.cs;
+  if (!c) return null;
+  const rs = c.rs == null ? "—" : `${c.rs > 0 ? "+" : ""}${fmt(c.rs, 3)}`;
+  const ma = ["30-week MA", `₹${fmt(c.ma30)}`, `${c.maSlopePct > 0 ? "+" : ""}${c.maSlopePct}% over 4 weeks`];
+  const items =
+    screen === "range-reversal"
+      ? [
+          ["Monthly range", `₹${fmt(c.support)} – ₹${fmt(c.resistance)}`, `${c.rangeMonths} months from ${c.rangeStart} · ${c.depthPct}% deep`],
+          ["Tests", `floor ${c.supportTests}× · top ${c.resistanceTests}×`, "touches within 8%, 3+ months apart"],
+          ["Low", `₹${fmt(c.testLow)}`, c.spring ? `${c.testMonth} · undercut the floor by ${c.undercutPct}% (Spring)` : `${c.testMonth} · held the floor`],
+          ["Reversal month", c.reversalMonth, `${c.reversalInProgress ? "in progress · " : ""}+${c.monthBounceFromLowPct}% off the low · ${c.monthVolRatio}× volume`],
+          ["Weekly", `+${c.weekBounceFromLowPct}% off ₹${fmt(c.swingLow)}`, `low wk of ${c.swingLowWeekOf} · ${c.volSpike}× volume wk of ${c.volSpikeWeekOf}`],
+          ["30-week MA", `₹${fmt(c.ma30)}`, `${c.weeksSinceReclaim === 0 ? "reclaimed this week" : `reclaimed ${c.weeksSinceReclaim}w ago`} · ${c.ma30SlopePct > 0 ? "+" : ""}${c.ma30SlopePct}% over 4 weeks`],
+          ["Targets", `₹${fmt(c.mid)} · ₹${fmt(c.resistance)}`, `midpoint +${c.upsideToMidPct}% · range top +${c.upsideToTopPct}%`],
+          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
+          ["Stop", `₹${fmt(c.stop)}`, "2% under the lower of the monthly and weekly lows"],
+        ]
+      : screen === "base-breakout"
+      ? [
+          ["Base", `${c.baseWeeks} weeks`, `${c.depthPct}% deep · low ₹${fmt(c.baseLow)}`],
+          ["Ceiling", `₹${fmt(c.level)}`, `highest weekly close · tested ${c.touches}×`],
+          ["Breakout", `wk of ${c.breakoutWeekOf}`, `${c.volMult}× the 20-week avg volume`],
+          ["From ceiling", `${c.extensionPct > 0 ? "+" : ""}${c.extensionPct}%`, "Not past 20% — still close to the level"],
+          ["Overhead high", `₹${fmt(c.overheadHigh)}`, `${c.roomToOverheadPct}% above — the next resistance`],
+          ma,
+          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
+          ["Stop", `₹${fmt(c.stop)}`, "A weekly close under the base low ends the setup"],
+        ]
+      : screen === "ath-breakout"
+      ? [
+          ["Old high", `₹${fmt(c.level)}`, `wk of ${c.levelWeekOf} · ${c.weeksSinceHigh} weeks old`],
+          ["Base under it", `${c.baseDepthPct}% deep`, `low ₹${fmt(c.baseLow)}`],
+          ["Breakout", `wk of ${c.breakoutWeekOf}`, `${c.volMult}× the 20-week avg volume`],
+          ["From old high", `${c.extensionPct > 0 ? "+" : ""}${c.extensionPct}%`, c.fullHistory ? "High of all the data fetched" : "Highest in 3 years"],
+          ma,
+          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
+          ["Stop", `₹${fmt(c.stop)}`, "Higher of the 30-week MA and 8% under the old high"],
+        ]
+      : [
+          ["Breakout", `₹${fmt(c.level)}`, `${c.breakoutKind === "ath" ? "ATH" : "Base"} breakout · wk of ${c.breakoutWeekOf} (${c.weeksSinceBreakout}w ago)`],
+          ["Run-up", `+${c.runUpPct}%`, `to ₹${fmt(c.peak)} · wk of ${c.peakWeekOf}`],
+          ["Pullback", `−${c.pullbackPct}%`, `to ₹${fmt(c.pullbackLow)} · wk of ${c.pullbackLowWeekOf}`],
+          ["Support", c.support, `close ${c.distToLevelPct > 0 ? "+" : ""}${c.distToLevelPct}% vs level · ${c.distToMaPct > 0 ? "+" : ""}${c.distToMaPct}% vs MA`],
+          ["Pullback volume", c.pullbackVolRatio == null ? "—" : `${c.pullbackVolRatio}×`, "of the run-up's average — under 1 = drying up"],
+          ma,
+          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
+          ["Stop", `₹${fmt(c.stop)}`, "Lower of the pullback low and 5% under the level"],
+        ];
+  return (
+    <div className="grid gap-x-6 gap-y-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
+      {items.map(([label, value, sub]) => (
+        <div key={label}>
+          <span className="block text-[10px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
+            {label}
+          </span>
+          <span className="block font-mono text-sm" style={{ color: "var(--text)" }}>
+            {value}
+          </span>
+          <span className="block text-[10px]" style={{ color: "var(--text-faint)" }}>
+            {sub}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // Turnover in ₹ Cr, compact: 0.84 Cr / 12.3 Cr / 1,240 Cr.
 export default function ScreenerTab({ screen, archived = false, onAddToWatchlist, watchlistSymbols, onOpenDetail }) {
   // Turnover is shown on the front-row screens; archived ones keep their
@@ -519,14 +590,15 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
   const isShakeout = screen === "shakeout";
   const isMonthly = screen === "monthly-breakout";
   const isTrendline = screen === "trendline-breakout";
+  const isSetup = SETUP_TAB_SCREENS.includes(screen);
   // All three of the new tabs show their own "Reason added" / "Entry"
   // columns instead of the generic 30WMA + debut columns, per the
   // requested column set.
-  const hideGenericCols = isWyckoff || isWeinstein || isTriple || isTrendline;
+  const hideGenericCols = isWyckoff || isWeinstein || isTriple || isTrendline || isSetup;
   // Screens whose rows carry a stage journey — previous stage, changes
   // inside the stage, and the invalidation level.
   const showJourney = isStage2 || isWyckoff || isWeinstein;
-  const expandable = isStage2 || isWyckoff || isTriple || isWeinstein || isShakeout || isTrendline;
+  const expandable = isStage2 || isWyckoff || isTriple || isWeinstein || isShakeout || isTrendline || isSetup;
 
   const filteredRows = applyNumericFilters(data?.rows, numeric, { priceKey: "close", volumeKey: "volume" });
   const phaseFilteredRows =
@@ -567,8 +639,8 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
   // its Status priority (1 = crossing the listing-day high).
   const { sorted, sort, onSort } = useSortableRows(
     phaseFilteredRows,
-    isPocket ? "volVsDownVol" : isIpo ? "ipoStatusRank" : isShakeout ? "skSort" : isMonthly ? "mbStatusRank" : "volumeRatio",
-    isIpo || isMonthly ? "asc" : "desc"
+    isPocket ? "volVsDownVol" : isIpo ? "ipoStatusRank" : isShakeout ? "skSort" : isMonthly ? "mbStatusRank" : isSetup ? "csStatusRank" : "volumeRatio",
+    isIpo || isMonthly || isSetup ? "asc" : "desc"
   );
   const def = isConfluence ? CONFLUENCE_DEF : SCREENS[screen];
 
@@ -919,6 +991,14 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
             ? `No stock has a recent Wyckoff Aggressive or Conservative entry as of ${data.asOf}.`
             : isWeinstein
             ? `No stock entered a new Weinstein stage in the last few weeks, as of ${data.asOf}.`
+            : screen === "base-breakout"
+            ? `No stock closed out of a 20–80 week base on 1.5× volume this week or last, as of ${data.asOf}.`
+            : screen === "ath-breakout"
+            ? `No stock closed above a 3-year high (at least 26 weeks old) on 2× volume this week or last, as of ${data.asOf}.`
+            : screen === "range-reversal"
+            ? `No stock is bouncing off the floor of a multi-year monthly range with a fresh weekly 30-week MA reclaim, as of ${data.asOf}.`
+            : screen === "breakout-retest"
+            ? `No recent breakout has pulled back into its breakout level or the rising 30-week MA, as of ${data.asOf}.`
             : isTrendline
             ? `No stock closed above a long falling trendline out of a base, on volume, in the last 10 weeks as of ${data.asOf}.`
             : isTriple
@@ -1087,6 +1167,59 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
                       sort={sort}
                       onSort={onSort}
                       title="Out of 100 — how closely the shape matches: touches, volume, shakeout, recency, prior spike, rising MA, decline depth"
+                    />
+                  )}
+                  {isSetup && (
+                    <SortableTh
+                      label="Status"
+                      sortKey="csStatusRank"
+                      sort={sort}
+                      onSort={onSort}
+                      align="left"
+                      title={
+                        screen === "range-reversal"
+                          ? "Spring = the low undercut the range floor before reversing. Support bounce = it held the floor"
+                          : screen === "breakout-retest"
+                          ? "Triggered = green week closing above last week's high. Bouncing = green, top half of the range. In zone = sitting on support"
+                          : "Which week the breakout close happened — this week's candle is provisional until Friday"
+                      }
+                    />
+                  )}
+                  {isSetup && (
+                    <SortableTh
+                      label="Reason added"
+                      sortKey="csVolMult"
+                      sort={sort}
+                      onSort={onSort}
+                      align="left"
+                      title="The base, breakout, volume and stop behind this match"
+                    />
+                  )}
+                  {isSetup && (
+                    <SortableTh
+                      label={screen === "range-reversal" ? "Support" : screen === "breakout-retest" ? "Level" : "Breakout"}
+                      sortKey="entryPrice"
+                      sort={sort}
+                      onSort={onSort}
+                      title={screen === "range-reversal" ? "The range floor (monthly), how far the close is above it, and the month of the low" : screen === "breakout-retest" ? "The old breakout level being retested, and how far the close is from it" : "The level cleared, and how far above it the close is"}
+                    />
+                  )}
+                  {isSetup && (
+                    <SortableTh
+                      label={screen === "range-reversal" ? "Month vol" : screen === "breakout-retest" ? "PB vol" : "Brk vol"}
+                      sortKey="csVolMult"
+                      sort={sort}
+                      onSort={onSort}
+                      title={screen === "range-reversal" ? "Reversal month's volume ÷ the 12-month average (projected if the month is in progress)" : screen === "breakout-retest" ? "Average pullback volume ÷ average run-up volume — under 1 = sellers drying up" : "Breakout week's volume ÷ the 20-week average before it"}
+                    />
+                  )}
+                  {isSetup && (
+                    <SortableTh
+                      label="RS vs N500"
+                      sortKey="csRs"
+                      sort={sort}
+                      onSort={onSort}
+                      title="Relative Strength vs the NIFTY 500 over 52 weeks: (stock ÷ stock 52w ago) ÷ (NIFTY 500 ÷ NIFTY 500 52w ago) − 1. Above 0 = outperforming"
                     />
                   )}
                   {isTriple && (
@@ -1352,6 +1485,8 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
                           ? "Click for the full stage journey"
                           : isTrendline
                           ? "Click for the trendline, base and breakout levels"
+                          : isSetup
+                          ? "Click for the base, breakout and stop levels"
                           : expandable
                           ? "Click for every entry point both methods give, and the stage journey"
                           : undefined
@@ -1591,6 +1726,50 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
                       {isTrendline && (
                         <td className="py-2.5 px-2 text-right font-mono text-sm" style={{ color: "var(--text)" }}>
                           {r.tlbScore}
+                        </td>
+                      )}
+                      {isSetup && (
+                        <td className="py-2.5 px-2 text-left">
+                          <span
+                            className="text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap"
+                            style={{
+                              borderColor: r.csTone === "bullish" ? "var(--gain)" : "var(--border)",
+                              color: r.csTone === "bullish" ? "var(--gain)" : "var(--text-muted)",
+                            }}
+                          >
+                            {r.csStatusLabel}
+                          </span>
+                        </td>
+                      )}
+                      {isSetup && (
+                        <td className="py-2.5 px-2 text-left max-w-[340px]">
+                          <p className="text-[11px] leading-snug" style={{ color: "var(--text-faint)" }}>
+                            {r.reason}
+                          </p>
+                        </td>
+                      )}
+                      {isSetup && (
+                        <td className="py-2.5 px-2 text-right">
+                          <span className="font-mono text-sm" style={{ color: "var(--text)" }}>
+                            ₹{fmt(r.entryPrice)}
+                          </span>
+                          <span className="block text-[10px]" style={{ color: "var(--text-faint)" }}>
+                            {r.extensionPct > 0 ? "+" : ""}
+                            {r.extensionPct}% · {screen === "range-reversal" ? `low ${r.entryDate}` : `wk of ${r.entryDate}`}
+                          </span>
+                        </td>
+                      )}
+                      {isSetup && (
+                        <td className="py-2.5 px-2 text-right font-mono text-sm" style={{ color: "var(--accent)" }}>
+                          {r.csVolMult == null ? "—" : `${r.csVolMult}×`}
+                        </td>
+                      )}
+                      {isSetup && (
+                        <td
+                          className="py-2.5 px-2 text-right font-mono text-sm"
+                          style={{ color: r.csRs == null ? "var(--text-faint)" : r.csRs > 0 ? "var(--gain)" : "var(--loss)" }}
+                        >
+                          {r.csRs == null ? "—" : `${r.csRs > 0 ? "+" : ""}${fmt(r.csRs, 3)}`}
                         </td>
                       )}
                       {isTriple && (
@@ -1997,6 +2176,13 @@ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist
                       <tr style={{ background: "var(--surface-2)" }}>
                         <td colSpan={30} className="px-4 py-3">
                           <TrendlineBreakoutPanel row={r} />
+                        </td>
+                      </tr>
+                    )}
+                    {isSetup && isOpen && (
+                      <tr style={{ background: "var(--surface-2)" }}>
+                        <td colSpan={30} className="px-4 py-3">
+                          <ChartSetupPanel screen={screen} row={r} />
                         </td>
                       </tr>
                     )}

@@ -1,0 +1,1212 @@
+diff -ruN a/app/api/screeners/route.js b/app/api/screeners/route.js
+--- a/app/api/screeners/route.js	2026-12-20 14:09:50.290689754 +0530
++++ b/app/api/screeners/route.js	2026-12-20 14:09:50.297756644 +0530
+@@ -31,12 +31,14 @@
+ import { fetchIndexOHLCV, fetchWeeklyOHLCVBatch, fetchMonthlyOHLCVBatch } from "@/lib/screenerIndicators";
+ import { analyzeMonthlyBreakout, buildMonthly, MB } from "@/lib/monthlyBreakout";
+ import { recordScreenSnapshot, getOccurrenceHistory } from "@/lib/screenerMembership";
+-import { analyzePersonalLearning, PL } from "@/lib/personalLearning";
++import { analyzePersonalLearning, dedupeWeekly, PL } from "@/lib/personalLearning";
+ import { pocketPivotStage1, pocketPivotStage2 } from "@/lib/pocketPivot";
+ import { analyzeIpoBase, IPO_STATUS } from "@/lib/ipoBase";
+ import { getIssuePrices } from "@/lib/ipoIssuePrices";
+ import { shakeoutPrefilter, analyzeShakeout } from "@/lib/shakeout";
+ import { analyzeTrendlineBreakout, TLB, TLB_STAGE_INFO } from "@/lib/trendlineBreakout";
++import { CS, CS_STATUS_INFO, CHART_SETUP_SCREENS, prepareSeries, analyzeChartSetup } from "@/lib/chartSetups";
++import { RR, RR_STATUS_INFO, analyzeWeeklyReversal, analyzeRangeReversal } from "@/lib/rangeReversal";
+ 
+ export const dynamic = "force-dynamic";
+ // Each screen fetches ~31 bhavcopy files (cached per-day for a week) and
+@@ -902,6 +904,226 @@
+ }
+ 
+ /**
++ * Chart setups — Base breakout, ATH breakout and Breakout retest tabs
++ * (lib/chartSetups.js), modelled on the BBOX weekly chart. Weekly bars only.
++ * They need a 3-year high, so they fetch 5 years of weekly bars rather than
++ * the 2 years the other weekly screens use; the three tabs share that one
++ * cached fetch (6 h), and the NIFTY 500 fetch Personal learning already makes.
++ */
++async function runChartSetupScreen({ screen, days, universe, asOfCutoff, isLive, recordMembership = false }) {
++  const latest = days[days.length - 1];
++  const resolved = await resolveWideUniverse(universe);
++  const bySymbol = new Map(universe.map((u) => [u.symbol, u]));
++  const inUniverse = resolved.symbols.map((s) => bySymbol.get(s)).filter(Boolean);
++
++  const [weekly, benchmark] = await Promise.all([
++    fetchWeeklyOHLCVBatch(
++      inUniverse.map((u) => u.symbol),
++      { concurrency: STAGE_WEEKLY_CONCURRENCY, range: CS.fetchRange }
++    ),
++    fetchIndexOHLCV(PL.benchmark.symbol).catch(() => null),
++  ]);
++  // RS is shown, not filtered, so a missing benchmark just blanks the column.
++  const benchByKey = benchmark?.bars?.length
++    ? new Map(toWeeklyBars(benchmark.bars.filter((b) => b.t <= asOfCutoff)).map((w) => [w.key, w.c]))
++    : null;
++
++  const rows = [];
++  for (const { symbol, series } of inUniverse) {
++    const raw = weekly.get(symbol);
++    if (!raw?.length) continue;
++    const bars = dedupeWeekly(raw.filter((b) => b.t <= asOfCutoff));
++    if (bars.length < CS.maWeeks + CS.maSlopeWeeks + 2) continue;
++    const hit = analyzeChartSetup(screen, prepareSeries(bars, benchByKey));
++    if (!hit) continue;
++
++    const row = baseRow(symbol, series);
++    const info = CS_STATUS_INFO[hit.status];
++    row.cs = hit;
++    row.csStatus = hit.status;
++    row.csStatusLabel = info.name;
++    row.csTone = info.tone;
++    row.csStatusRank = info.rank;
++    row.csRs = hit.rs;
++    row.wma30 = hit.ma30;
++    row.entryPrice = hit.level;
++    row.entryDate = hit.breakoutWeekOf;
++    row.extensionPct = hit.extensionPct ?? hit.distToLevelPct;
++    row.csVolMult = hit.volMult ?? hit.pullbackVolRatio;
++
++    if (screen === "base-breakout") {
++      row.reason =
++        `Closed above a ${hit.baseWeeks}-week base (ceiling ₹${fmt2(hit.level)}, tested ${hit.touches}×, ${hit.depthPct}% deep) ` +
++        `in the week of ${hit.breakoutWeekOf} on ${hit.volMult}× volume. 30-week MA ₹${fmt2(hit.ma30)} (${hit.maSlopePct}% over 4 weeks). ` +
++        `Older high ₹${fmt2(hit.overheadHigh)} is ${hit.roomToOverheadPct}% above. Stop under the base low ₹${fmt2(hit.baseLow)}.`;
++    } else if (screen === "ath-breakout") {
++      row.reason =
++        `Closed above the ₹${fmt2(hit.level)} high set in the week of ${hit.levelWeekOf} — ${hit.weeksSinceHigh} weeks old` +
++        `${hit.fullHistory ? ", the highest in all the data" : ", the highest in 3 years"} — in the week of ${hit.breakoutWeekOf} ` +
++        `on ${hit.volMult}× volume, out of a ${hit.baseDepthPct}% deep base. 30-week MA rising (${hit.maSlopePct}% over 4 weeks).`;
++    } else {
++      row.reason =
++        `${hit.breakoutKind === "ath" ? "ATH" : "Base"} breakout through ₹${fmt2(hit.level)} in the week of ${hit.breakoutWeekOf}, ` +
++        `ran ${hit.runUpPct}% to ₹${fmt2(hit.peak)}, then pulled back ${hit.pullbackPct}% to ₹${fmt2(hit.pullbackLow)} ` +
++        `onto the ${hit.support}${hit.pullbackVolRatio != null ? ` on ${hit.pullbackVolRatio}× the run-up's volume` : ""}. ` +
++        `Stop ₹${fmt2(hit.stop)}.`;
++    }
++    rows.push(row);
++  }
++
++  if (isLive) {
++    const progress = sessionProgress();
++    for (const row of rows) {
++      row.isLive = true;
++      row.deliveryIsPreviousSession = true;
++      row.projectedVolume = progress > 0.05 && row.volume != null ? Math.round(row.volume / progress) : null;
++    }
++  }
++
++  rows.sort((a, b) => a.csStatusRank - b.csStatusRank || (b.csVolMult ?? 0) - (a.csVolMult ?? 0));
++  if (screen === "breakout-retest") {
++    rows.sort((a, b) => a.csStatusRank - b.csStatusRank || Math.abs(a.extensionPct ?? 0) - Math.abs(b.extensionPct ?? 0));
++  }
++
++  if (recordMembership) {
++    try {
++      await recordScreenSnapshot(screen, latest.date, rows.map((r) => r.symbol));
++    } catch {
++      // Non-fatal.
++    }
++  }
++
++  const counts = rows.reduce((m, r) => ((m[r.csStatusLabel] = (m[r.csStatusLabel] ?? 0) + 1), m), {});
++  return {
++    screen,
++    label: SCREENS[screen].label,
++    description: SCREENS[screen].description,
++    asOf: latest.date,
++    windowFirstDate: days[0]?.date ?? null,
++    universeSize: universe.length,
++    stageUniverseSource: resolved.source,
++    stageWeeklyScanned: inUniverse.length,
++    resultCount: rows.length,
++    params: CS,
++    notes: [
++      resolved.sourceLabel,
++      rows.length ? `${Object.entries(counts).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ")}.` : "",
++      benchByKey ? "" : `Couldn't load ${PL.benchmark.label} from Yahoo, so the RS column is blank.`,
++    ].filter(Boolean),
++    rows,
++  };
++}
++
++/**
++ * Range reversal tab — a bounce off the floor of a multi-year range,
++ * confirmed on the monthly AND weekly chart (lib/rangeReversal.js).
++ * Two passes: the weekly checks first on the shared 5-year weekly fetch
++ * (same cache as the chart-setup tabs), then 10 years of monthly bars only
++ * for the stocks that pass — the month in progress rebuilt from NSE's daily
++ * files, as Monthly breakout does.
++ */
++async function runRangeReversalScreen({ days, universe, asOfCutoff, isLive, recordMembership = false }) {
++  const latest = days[days.length - 1];
++  const resolved = await resolveWideUniverse(universe);
++  const bySymbol = new Map(universe.map((u) => [u.symbol, u]));
++  const inUniverse = resolved.symbols.map((s) => bySymbol.get(s)).filter(Boolean);
++
++  const [weekly, benchmark] = await Promise.all([
++    fetchWeeklyOHLCVBatch(
++      inUniverse.map((u) => u.symbol),
++      { concurrency: STAGE_WEEKLY_CONCURRENCY, range: CS.fetchRange }
++    ),
++    fetchIndexOHLCV(PL.benchmark.symbol).catch(() => null),
++  ]);
++  const benchByKey = benchmark?.bars?.length
++    ? new Map(toWeeklyBars(benchmark.bars.filter((b) => b.t <= asOfCutoff)).map((w) => [w.key, w.c]))
++    : null;
++
++  // Pass 1 — weekly only (no support level yet).
++  const weeklyPass = [];
++  for (const u of inUniverse) {
++    const raw = weekly.get(u.symbol);
++    if (!raw?.length) continue;
++    const bars = dedupeWeekly(raw.filter((b) => b.t <= asOfCutoff));
++    if (analyzeWeeklyReversal(bars, null, null)) weeklyPass.push({ ...u, bars });
++  }
++
++  // Pass 2 — monthly range + the weekly low checked against its support.
++  const monthly = weeklyPass.length
++    ? await fetchMonthlyOHLCVBatch(weeklyPass.map((u) => u.symbol), { concurrency: 20 })
++    : new Map();
++  const rows = [];
++  for (const { symbol, series, bars } of weeklyPass) {
++    const built = buildMonthly(monthly.get(symbol), series, latest.date);
++    if (!built) continue;
++    const hit = analyzeRangeReversal({ months: [...built.completed, built.current], weekly: bars, benchByKey });
++    if (!hit) continue;
++
++    const row = baseRow(symbol, series);
++    const info = RR_STATUS_INFO[hit.status];
++    row.cs = hit;
++    row.csStatus = hit.status;
++    row.csStatusLabel = info.name;
++    row.csTone = info.tone;
++    row.csStatusRank = info.rank;
++    row.csRs = hit.rs;
++    row.csVolMult = hit.monthVolRatio;
++    row.wma30 = hit.ma30;
++    row.entryPrice = hit.support;
++    row.entryDate = hit.testMonth;
++    row.extensionPct = r2pct(row.close, hit.support);
++    row.reason =
++      `${hit.rangeMonths}-month range ₹${fmt2(hit.support)}–₹${fmt2(hit.resistance)} (${hit.depthPct}% deep, floor tested ${hit.supportTests}×, ` +
++      `top ${hit.resistanceTests}×). ${hit.spring ? `Undercut the floor by ${hit.undercutPct}% to` : "Came back to"} ₹${fmt2(hit.testLow)} in ${hit.testMonth}, ` +
++      `then ${hit.reversalInProgress ? "this month is" : `${hit.reversalMonth} was`} up ${hit.monthBounceFromLowPct}% off the low on ${hit.monthVolRatio}× monthly volume. ` +
++      `Weekly: back above the 30-week MA ₹${fmt2(hit.ma30)}${hit.weeksSinceReclaim === 0 ? " this week" : ` ${hit.weeksSinceReclaim}w ago`}, ` +
++      `${hit.volSpike}× volume spike. Midpoint ₹${fmt2(hit.mid)} (+${hit.upsideToMidPct}%), top +${hit.upsideToTopPct}%. Stop ₹${fmt2(hit.stop)}.`;
++    rows.push(row);
++  }
++
++  if (isLive) {
++    const progress = sessionProgress();
++    for (const row of rows) {
++      row.isLive = true;
++      row.deliveryIsPreviousSession = true;
++      row.projectedVolume = progress > 0.05 && row.volume != null ? Math.round(row.volume / progress) : null;
++    }
++  }
++  rows.sort((a, b) => a.csStatusRank - b.csStatusRank || (b.csVolMult ?? 0) - (a.csVolMult ?? 0));
++
++  if (recordMembership) {
++    try {
++      await recordScreenSnapshot("range-reversal", latest.date, rows.map((r) => r.symbol));
++    } catch {
++      // Non-fatal.
++    }
++  }
++
++  return {
++    screen: "range-reversal",
++    label: SCREENS["range-reversal"].label,
++    description: SCREENS["range-reversal"].description,
++    asOf: latest.date,
++    windowFirstDate: days[0]?.date ?? null,
++    universeSize: universe.length,
++    stageUniverseSource: resolved.source,
++    stageWeeklyScanned: inUniverse.length,
++    resultCount: rows.length,
++    params: RR,
++    notes: [
++      resolved.sourceLabel,
++      `${weeklyPass.length} passed the weekly checks (12%+ off an 8-week low, fresh 30-week MA reclaim, 2× volume week) and were checked against 10 years of monthly bars; ${rows.length} are bouncing off the floor of a long monthly range.`,
++      benchByKey ? "" : `Couldn't load ${PL.benchmark.label} from Yahoo, so the RS column is blank.`,
++    ].filter(Boolean),
++    rows,
++  };
++}
++
++function r2pct(a, b) {
++  return a && b ? Math.round((a / b - 1) * 10000) / 100 : null;
++}
++
++/**
+  * Monthly breakout tab — closes above a monthly high that has stood for
+  * 12+ months (lib/monthlyBreakout.js). Cheap bhavcopy pre-filter (near the
+  * top of its recent range, liquid), then 10 years of monthly bars from
+@@ -1143,6 +1365,16 @@
+       return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
+     }
+ 
++    if (screen === "range-reversal") {
++      const result = withSince(await runRangeReversalScreen({ days, universe, asOfCutoff, isLive, recordMembership }));
++      return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
++    }
++
++    if (CHART_SETUP_SCREENS.includes(screen)) {
++      const result = withSince(await runChartSetupScreen({ screen, days, universe, asOfCutoff, isLive, recordMembership }));
++      return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
++    }
++
+     if (!isConfluence) {
+       const result = withSince(await runScreen({ screen, days, universe, asOfCutoff, isLive, recordMembership }));
+       return Response.json({ ...result, requestedDate, dateAdjusted, live: liveInfo, isLive });
+diff -ruN a/components/ScreenerTab.js b/components/ScreenerTab.js
+--- a/components/ScreenerTab.js	2026-12-20 14:09:50.302689754 +0530
++++ b/components/ScreenerTab.js	2026-12-20 14:09:50.306522177 +0530
+@@ -17,6 +17,7 @@
+ import { PrevStageCell, StageChangesCell, InvalidationCell, StageJourneyPanel } from "@/components/StageJourney";
+ import { fmt, fmtVolume, fmtTurnover, fmtCap } from "@/lib/format";
+ import TableFrame from "@/components/ui/TableFrame";
++import { SETUP_TAB_SCREENS } from "@/lib/chartSetups";
+ 
+ function todayIST() {
+   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+@@ -422,6 +423,76 @@
+   );
+ }
+ 
++// Base breakout / ATH breakout / Breakout retest tabs: the levels behind a
++// match, in the order you'd read them off the weekly chart.
++function ChartSetupPanel({ screen, row }) {
++  const c = row.cs;
++  if (!c) return null;
++  const rs = c.rs == null ? "—" : `${c.rs > 0 ? "+" : ""}${fmt(c.rs, 3)}`;
++  const ma = ["30-week MA", `₹${fmt(c.ma30)}`, `${c.maSlopePct > 0 ? "+" : ""}${c.maSlopePct}% over 4 weeks`];
++  const items =
++    screen === "range-reversal"
++      ? [
++          ["Monthly range", `₹${fmt(c.support)} – ₹${fmt(c.resistance)}`, `${c.rangeMonths} months from ${c.rangeStart} · ${c.depthPct}% deep`],
++          ["Tests", `floor ${c.supportTests}× · top ${c.resistanceTests}×`, "touches within 8%, 3+ months apart"],
++          ["Low", `₹${fmt(c.testLow)}`, c.spring ? `${c.testMonth} · undercut the floor by ${c.undercutPct}% (Spring)` : `${c.testMonth} · held the floor`],
++          ["Reversal month", c.reversalMonth, `${c.reversalInProgress ? "in progress · " : ""}+${c.monthBounceFromLowPct}% off the low · ${c.monthVolRatio}× volume`],
++          ["Weekly", `+${c.weekBounceFromLowPct}% off ₹${fmt(c.swingLow)}`, `low wk of ${c.swingLowWeekOf} · ${c.volSpike}× volume wk of ${c.volSpikeWeekOf}`],
++          ["30-week MA", `₹${fmt(c.ma30)}`, `${c.weeksSinceReclaim === 0 ? "reclaimed this week" : `reclaimed ${c.weeksSinceReclaim}w ago`} · ${c.ma30SlopePct > 0 ? "+" : ""}${c.ma30SlopePct}% over 4 weeks`],
++          ["Targets", `₹${fmt(c.mid)} · ₹${fmt(c.resistance)}`, `midpoint +${c.upsideToMidPct}% · range top +${c.upsideToTopPct}%`],
++          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
++          ["Stop", `₹${fmt(c.stop)}`, "2% under the lower of the monthly and weekly lows"],
++        ]
++      : screen === "base-breakout"
++      ? [
++          ["Base", `${c.baseWeeks} weeks`, `${c.depthPct}% deep · low ₹${fmt(c.baseLow)}`],
++          ["Ceiling", `₹${fmt(c.level)}`, `highest weekly close · tested ${c.touches}×`],
++          ["Breakout", `wk of ${c.breakoutWeekOf}`, `${c.volMult}× the 20-week avg volume`],
++          ["From ceiling", `${c.extensionPct > 0 ? "+" : ""}${c.extensionPct}%`, "Not past 20% — still close to the level"],
++          ["Overhead high", `₹${fmt(c.overheadHigh)}`, `${c.roomToOverheadPct}% above — the next resistance`],
++          ma,
++          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
++          ["Stop", `₹${fmt(c.stop)}`, "A weekly close under the base low ends the setup"],
++        ]
++      : screen === "ath-breakout"
++      ? [
++          ["Old high", `₹${fmt(c.level)}`, `wk of ${c.levelWeekOf} · ${c.weeksSinceHigh} weeks old`],
++          ["Base under it", `${c.baseDepthPct}% deep`, `low ₹${fmt(c.baseLow)}`],
++          ["Breakout", `wk of ${c.breakoutWeekOf}`, `${c.volMult}× the 20-week avg volume`],
++          ["From old high", `${c.extensionPct > 0 ? "+" : ""}${c.extensionPct}%`, c.fullHistory ? "High of all the data fetched" : "Highest in 3 years"],
++          ma,
++          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
++          ["Stop", `₹${fmt(c.stop)}`, "Higher of the 30-week MA and 8% under the old high"],
++        ]
++      : [
++          ["Breakout", `₹${fmt(c.level)}`, `${c.breakoutKind === "ath" ? "ATH" : "Base"} breakout · wk of ${c.breakoutWeekOf} (${c.weeksSinceBreakout}w ago)`],
++          ["Run-up", `+${c.runUpPct}%`, `to ₹${fmt(c.peak)} · wk of ${c.peakWeekOf}`],
++          ["Pullback", `−${c.pullbackPct}%`, `to ₹${fmt(c.pullbackLow)} · wk of ${c.pullbackLowWeekOf}`],
++          ["Support", c.support, `close ${c.distToLevelPct > 0 ? "+" : ""}${c.distToLevelPct}% vs level · ${c.distToMaPct > 0 ? "+" : ""}${c.distToMaPct}% vs MA`],
++          ["Pullback volume", c.pullbackVolRatio == null ? "—" : `${c.pullbackVolRatio}×`, "of the run-up's average — under 1 = drying up"],
++          ma,
++          ["RS vs NIFTY 500", rs, "52-week, above 0 = outperforming"],
++          ["Stop", `₹${fmt(c.stop)}`, "Lower of the pullback low and 5% under the level"],
++        ];
++  return (
++    <div className="grid gap-x-6 gap-y-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
++      {items.map(([label, value, sub]) => (
++        <div key={label}>
++          <span className="block text-[10px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
++            {label}
++          </span>
++          <span className="block font-mono text-sm" style={{ color: "var(--text)" }}>
++            {value}
++          </span>
++          <span className="block text-[10px]" style={{ color: "var(--text-faint)" }}>
++            {sub}
++          </span>
++        </div>
++      ))}
++    </div>
++  );
++}
++
+ // Turnover in ₹ Cr, compact: 0.84 Cr / 12.3 Cr / 1,240 Cr.
+ export default function ScreenerTab({ screen, archived = false, onAddToWatchlist, watchlistSymbols, onOpenDetail }) {
+   // Turnover is shown on the front-row screens; archived ones keep their
+@@ -519,14 +590,15 @@
+   const isShakeout = screen === "shakeout";
+   const isMonthly = screen === "monthly-breakout";
+   const isTrendline = screen === "trendline-breakout";
++  const isSetup = SETUP_TAB_SCREENS.includes(screen);
+   // All three of the new tabs show their own "Reason added" / "Entry"
+   // columns instead of the generic 30WMA + debut columns, per the
+   // requested column set.
+-  const hideGenericCols = isWyckoff || isWeinstein || isTriple || isTrendline;
++  const hideGenericCols = isWyckoff || isWeinstein || isTriple || isTrendline || isSetup;
+   // Screens whose rows carry a stage journey — previous stage, changes
+   // inside the stage, and the invalidation level.
+   const showJourney = isStage2 || isWyckoff || isWeinstein;
+-  const expandable = isStage2 || isWyckoff || isTriple || isWeinstein || isShakeout || isTrendline;
++  const expandable = isStage2 || isWyckoff || isTriple || isWeinstein || isShakeout || isTrendline || isSetup;
+ 
+   const filteredRows = applyNumericFilters(data?.rows, numeric, { priceKey: "close", volumeKey: "volume" });
+   const phaseFilteredRows =
+@@ -567,8 +639,8 @@
+   // its Status priority (1 = crossing the listing-day high).
+   const { sorted, sort, onSort } = useSortableRows(
+     phaseFilteredRows,
+-    isPocket ? "volVsDownVol" : isIpo ? "ipoStatusRank" : isShakeout ? "skSort" : isMonthly ? "mbStatusRank" : "volumeRatio",
+-    isIpo || isMonthly ? "asc" : "desc"
++    isPocket ? "volVsDownVol" : isIpo ? "ipoStatusRank" : isShakeout ? "skSort" : isMonthly ? "mbStatusRank" : isSetup ? "csStatusRank" : "volumeRatio",
++    isIpo || isMonthly || isSetup ? "asc" : "desc"
+   );
+   const def = isConfluence ? CONFLUENCE_DEF : SCREENS[screen];
+ 
+@@ -919,6 +991,14 @@
+             ? `No stock has a recent Wyckoff Aggressive or Conservative entry as of ${data.asOf}.`
+             : isWeinstein
+             ? `No stock entered a new Weinstein stage in the last few weeks, as of ${data.asOf}.`
++            : screen === "base-breakout"
++            ? `No stock closed out of a 20–80 week base on 1.5× volume this week or last, as of ${data.asOf}.`
++            : screen === "ath-breakout"
++            ? `No stock closed above a 3-year high (at least 26 weeks old) on 2× volume this week or last, as of ${data.asOf}.`
++            : screen === "range-reversal"
++            ? `No stock is bouncing off the floor of a multi-year monthly range with a fresh weekly 30-week MA reclaim, as of ${data.asOf}.`
++            : screen === "breakout-retest"
++            ? `No recent breakout has pulled back into its breakout level or the rising 30-week MA, as of ${data.asOf}.`
+             : isTrendline
+             ? `No stock closed above a long falling trendline out of a base, on volume, in the last 10 weeks as of ${data.asOf}.`
+             : isTriple
+@@ -1089,6 +1169,59 @@
+                       title="Out of 100 — how closely the shape matches: touches, volume, shakeout, recency, prior spike, rising MA, decline depth"
+                     />
+                   )}
++                  {isSetup && (
++                    <SortableTh
++                      label="Status"
++                      sortKey="csStatusRank"
++                      sort={sort}
++                      onSort={onSort}
++                      align="left"
++                      title={
++                        screen === "range-reversal"
++                          ? "Spring = the low undercut the range floor before reversing. Support bounce = it held the floor"
++                          : screen === "breakout-retest"
++                          ? "Triggered = green week closing above last week's high. Bouncing = green, top half of the range. In zone = sitting on support"
++                          : "Which week the breakout close happened — this week's candle is provisional until Friday"
++                      }
++                    />
++                  )}
++                  {isSetup && (
++                    <SortableTh
++                      label="Reason added"
++                      sortKey="csVolMult"
++                      sort={sort}
++                      onSort={onSort}
++                      align="left"
++                      title="The base, breakout, volume and stop behind this match"
++                    />
++                  )}
++                  {isSetup && (
++                    <SortableTh
++                      label={screen === "range-reversal" ? "Support" : screen === "breakout-retest" ? "Level" : "Breakout"}
++                      sortKey="entryPrice"
++                      sort={sort}
++                      onSort={onSort}
++                      title={screen === "range-reversal" ? "The range floor (monthly), how far the close is above it, and the month of the low" : screen === "breakout-retest" ? "The old breakout level being retested, and how far the close is from it" : "The level cleared, and how far above it the close is"}
++                    />
++                  )}
++                  {isSetup && (
++                    <SortableTh
++                      label={screen === "range-reversal" ? "Month vol" : screen === "breakout-retest" ? "PB vol" : "Brk vol"}
++                      sortKey="csVolMult"
++                      sort={sort}
++                      onSort={onSort}
++                      title={screen === "range-reversal" ? "Reversal month's volume ÷ the 12-month average (projected if the month is in progress)" : screen === "breakout-retest" ? "Average pullback volume ÷ average run-up volume — under 1 = sellers drying up" : "Breakout week's volume ÷ the 20-week average before it"}
++                    />
++                  )}
++                  {isSetup && (
++                    <SortableTh
++                      label="RS vs N500"
++                      sortKey="csRs"
++                      sort={sort}
++                      onSort={onSort}
++                      title="Relative Strength vs the NIFTY 500 over 52 weeks: (stock ÷ stock 52w ago) ÷ (NIFTY 500 ÷ NIFTY 500 52w ago) − 1. Above 0 = outperforming"
++                    />
++                  )}
+                   {isTriple && (
+                     <SortableTh
+                       label="Reason added"
+@@ -1352,6 +1485,8 @@
+                           ? "Click for the full stage journey"
+                           : isTrendline
+                           ? "Click for the trendline, base and breakout levels"
++                          : isSetup
++                          ? "Click for the base, breakout and stop levels"
+                           : expandable
+                           ? "Click for every entry point both methods give, and the stage journey"
+                           : undefined
+@@ -1593,6 +1728,50 @@
+                           {r.tlbScore}
+                         </td>
+                       )}
++                      {isSetup && (
++                        <td className="py-2.5 px-2 text-left">
++                          <span
++                            className="text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap"
++                            style={{
++                              borderColor: r.csTone === "bullish" ? "var(--gain)" : "var(--border)",
++                              color: r.csTone === "bullish" ? "var(--gain)" : "var(--text-muted)",
++                            }}
++                          >
++                            {r.csStatusLabel}
++                          </span>
++                        </td>
++                      )}
++                      {isSetup && (
++                        <td className="py-2.5 px-2 text-left max-w-[340px]">
++                          <p className="text-[11px] leading-snug" style={{ color: "var(--text-faint)" }}>
++                            {r.reason}
++                          </p>
++                        </td>
++                      )}
++                      {isSetup && (
++                        <td className="py-2.5 px-2 text-right">
++                          <span className="font-mono text-sm" style={{ color: "var(--text)" }}>
++                            ₹{fmt(r.entryPrice)}
++                          </span>
++                          <span className="block text-[10px]" style={{ color: "var(--text-faint)" }}>
++                            {r.extensionPct > 0 ? "+" : ""}
++                            {r.extensionPct}% · {screen === "range-reversal" ? `low ${r.entryDate}` : `wk of ${r.entryDate}`}
++                          </span>
++                        </td>
++                      )}
++                      {isSetup && (
++                        <td className="py-2.5 px-2 text-right font-mono text-sm" style={{ color: "var(--accent)" }}>
++                          {r.csVolMult == null ? "—" : `${r.csVolMult}×`}
++                        </td>
++                      )}
++                      {isSetup && (
++                        <td
++                          className="py-2.5 px-2 text-right font-mono text-sm"
++                          style={{ color: r.csRs == null ? "var(--text-faint)" : r.csRs > 0 ? "var(--gain)" : "var(--loss)" }}
++                        >
++                          {r.csRs == null ? "—" : `${r.csRs > 0 ? "+" : ""}${fmt(r.csRs, 3)}`}
++                        </td>
++                      )}
+                       {isTriple && (
+                         <td className="py-2.5 px-2 text-left max-w-[340px]">
+                           <div className="flex items-center gap-1.5 flex-wrap mb-1">
+@@ -2000,6 +2179,13 @@
+                         </td>
+                       </tr>
+                     )}
++                    {isSetup && isOpen && (
++                      <tr style={{ background: "var(--surface-2)" }}>
++                        <td colSpan={30} className="px-4 py-3">
++                          <ChartSetupPanel screen={screen} row={r} />
++                        </td>
++                      </tr>
++                    )}
+                     </Fragment>
+                   );
+                 })}
+diff -ruN a/components/StockChart.js b/components/StockChart.js
+--- a/components/StockChart.js	2026-12-20 14:09:50.311964953 +0530
++++ b/components/StockChart.js	2026-12-20 14:09:50.313493981 +0530
+@@ -34,6 +34,10 @@
+ // Short codes for screener markers; the full name is in the legend/tooltip.
+ const SCREEN_CODE = {
+   "trendline-breakout": "TL",
++  "base-breakout": "BB",
++  "ath-breakout": "ATH",
++  "breakout-retest": "RT",
++  "range-reversal": "RR",
+   "monthly-breakout": "MB",
+   "personal-learning": "PL",
+   "ipo-base": "IPO",
+diff -ruN a/lib/chartSetups.js b/lib/chartSetups.js
+--- a/lib/chartSetups.js	1970-01-01 05:30:00.000000000 +0530
++++ b/lib/chartSetups.js	2026-12-20 14:09:50.200513181 +0530
+@@ -0,0 +1,329 @@
++// Chart setups — three weekly screens modelled on the Black Box (BBOX)
++// weekly chart, Jan 2024 → Dec 2026:
++//
++//   base-breakout    A long sideways base (5–18 months), then a weekly close
++//                    above its ceiling on heavy volume, with the 30-week MA
++//                    flat or rising — while an older, higher high is still
++//                    overhead. (BBOX, Apr 2026: through ~₹569 with ₹709 above.)
++//
++//   ath-breakout     A weekly close above the highest high of the last
++//                    3 years, where that high is at least 26 weeks old —
++//                    the market has been selling into it for months — on
++//                    2×+ volume with a rising 30-week MA.
++//                    (BBOX, May 2026: through the Dec-2024 high of ~₹709.)
++//
++//   breakout-retest  One of the two breakouts above happened 6–40 weeks ago,
++//                    the stock ran 20%+, then pulled back 15%+ into the old
++//                    breakout level or the rising 30-week MA on lighter
++//                    volume, without a weekly close far below the level.
++//                    (BBOX, Sep 2026: back to ₹709 + 30-week MA.)
++//
++// Pure functions, no I/O. Input is the weekly bar shape from
++// fetchWeeklyOHLCV ({ t, o, h, l, c, v }, oldest first), run through
++// dedupeWeekly. The last bar may be the week still in progress.
++
++export const CS = {
++  maWeeks: 30, // same 30-week MA as Stage 2 / Weinstein / Trendline
++  maSlopeWeeks: 4,
++  volAvgWeeks: 20, // volume baseline: the 20 weeks BEFORE the bar
++  rsWeeks: 52, // RS vs NIFTY 500, same definition as Personal learning
++  fetchRange: "5y", // 156-week high lookback + MA warm-up
++  base: {
++    minWeeks: 20,
++    maxWeeks: 80,
++    maxDepthPct: 40, // (ceiling − base low) ÷ ceiling
++    touchTolPct: 4, // a weekly high within 4% under the ceiling is a test
++    minTouches: 2, // tests at least 3 weeks apart
++    minVolMult: 1.5,
++    maxExtensionPct: 20,
++    maxMaSlopeDownPct: 1, // 30W MA may slip at most 1% over 4 weeks
++    overheadClearancePct: 3, // must still be 3%+ below the 3-year high, else it's an ATH breakout
++    freshWeeks: 2, // breakout this week or last
++  },
++  ath: {
++    lookbackWeeks: 156,
++    minHistoryWeeks: 104,
++    minWeeksSinceHigh: 26,
++    freshWeeks: 2,
++    minVolMult: 2,
++    maxExtensionPct: 20,
++  },
++  retest: {
++    minWeeksSinceBreakout: 6,
++    maxWeeksSinceBreakout: 40,
++    minRunUpPct: 20,
++    minPullbackPct: 15,
++    zoneTolPct: 5, // pullback low within 5% above the level or the 30W MA
++    touchWeeks: 3, // that low was made within the last 3 weeks
++    maxCloseBelowPct: 5, // no weekly close more than 5% under the level
++    maxAboveZonePct: 8, // close no more than 8% above max(level, 30W MA)
++  },
++};
++
++export const CS_STATUS_INFO = {
++  // base-breakout / ath-breakout
++  "this-week": { name: "This week", tone: "bullish", rank: 1 },
++  "last-week": { name: "Last week", tone: "neutral", rank: 2 },
++  // breakout-retest
++  triggered: { name: "Triggered", tone: "bullish", rank: 1 },
++  bouncing: { name: "Bouncing", tone: "bullish", rank: 2 },
++  "in-zone": { name: "In zone", tone: "neutral", rank: 3 },
++};
++
++const r2 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);
++const pct = (a, b) => (b ? (a / b - 1) * 100 : 0);
++const weekOf = (bar) => new Date(bar.t * 1000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
++
++function maxIn(arr, from, to) {
++  let value = -Infinity;
++  let index = -1;
++  for (let k = Math.max(0, from); k <= to; k++) if (arr[k] > value) { value = arr[k]; index = k; }
++  return { value, index };
++}
++function minIn(arr, from, to) {
++  let m = Infinity;
++  for (let k = Math.max(0, from); k <= to; k++) if (arr[k] < m) m = arr[k];
++  return m;
++}
++function avgIn(arr, from, to) {
++  if (to < from) return 0;
++  let s = 0;
++  for (let k = from; k <= to; k++) s += arr[k];
++  return s / (to - from + 1);
++}
++
++/** Columns + rolling figures, computed once per stock and shared by all three checks. */
++export function prepareSeries(bars, benchByKey) {
++  const o = bars.map((b) => b.o ?? b.c);
++  const h = bars.map((b) => b.h);
++  const l = bars.map((b) => b.l);
++  const c = bars.map((b) => b.c);
++  const v = bars.map((b) => b.v ?? 0);
++  const n = bars.length;
++  const ma = new Array(n).fill(null);
++  let sum = 0;
++  for (let i = 0; i < n; i++) {
++    sum += c[i];
++    if (i >= CS.maWeeks) sum -= c[i - CS.maWeeks];
++    if (i >= CS.maWeeks - 1) ma[i] = sum / CS.maWeeks;
++  }
++  const volAvg = new Array(n).fill(null);
++  for (let i = CS.volAvgWeeks; i < n; i++) volAvg[i] = avgIn(v, i - CS.volAvgWeeks, i - 1);
++  const rsAt = (i) => {
++    if (!benchByKey || i - CS.rsWeeks < 0) return null;
++    const nNow = benchByKey.get(bars[i].key);
++    const nThen = benchByKey.get(bars[i - CS.rsWeeks].key);
++    if (!nNow || !nThen || !(c[i - CS.rsWeeks] > 0)) return null;
++    return c[i] / c[i - CS.rsWeeks] / (nNow / nThen) - 1;
++  };
++  return { bars, o, h, l, c, v, ma, volAvg, rsAt };
++}
++
++function maSlopePct(s, i) {
++  const a = s.ma[i];
++  const b = s.ma[i - CS.maSlopeWeeks];
++  return a == null || b == null ? null : pct(a, b);
++}
++
++// ---------------------------------------------------------------- Type 1
++
++/** Base breakout exactly at bar j (no recency / overhead rules). */
++function baseBreakoutAt(s, j) {
++  const bp = CS.base;
++  if (j < bp.minWeeks + 1 || s.ma[j] == null) return null;
++
++  // Longest base [j−L, j−1] that stays within the depth limit. Ceiling is
++  // on CLOSES so a stray wick doesn't move it.
++  let baseWeeks = 0;
++  let level = 0;
++  let baseLow = 0;
++  for (let L = bp.minWeeks; L <= bp.maxWeeks && j - L >= 0; L++) {
++    const ceil = maxIn(s.c, j - L, j - 1).value;
++    const low = minIn(s.l, j - L, j - 1);
++    if (((ceil - low) / ceil) * 100 > bp.maxDepthPct) break;
++    baseWeeks = L;
++    level = ceil;
++    baseLow = low;
++  }
++  if (baseWeeks < bp.minWeeks) return null;
++  if (!(s.c[j] > level && s.c[j - 1] < level)) return null;
++
++  let touches = 0;
++  let last = -99;
++  for (let k = j - baseWeeks; k <= j - 1; k++) {
++    if (s.h[k] >= level * (1 - bp.touchTolPct / 100) && k - last >= 3) { touches++; last = k; }
++  }
++  if (touches < bp.minTouches) return null;
++
++  const slope = maSlopePct(s, j);
++  if (s.c[j] <= s.ma[j] || slope == null || slope < -bp.maxMaSlopeDownPct) return null;
++  const va = s.volAvg[j];
++  const volMult = va ? s.v[j] / va : null;
++  if (volMult == null || volMult < bp.minVolMult) return null;
++
++  return { j, level, baseWeeks, baseLow, depthPct: ((level - baseLow) / level) * 100, touches, volMult, slope };
++}
++
++export function analyzeBaseBreakout(s) {
++  const n = s.bars.length;
++  const i = n - 1;
++  for (let k = 0; k < CS.base.freshWeeks; k++) {
++    const b = baseBreakoutAt(s, i - k);
++    if (!b) continue;
++    for (let m = b.j; m <= i; m++) if (s.c[m] <= b.level) return null; // gave it back
++    const extensionPct = pct(s.c[i], b.level);
++    if (extensionPct > CS.base.maxExtensionPct) return null;
++    const overhead = maxIn(s.h, i - CS.ath.lookbackWeeks, b.j - 1).value;
++    if (s.c[i] >= overhead * (1 - CS.base.overheadClearancePct / 100)) return null; // → ATH screen
++    const status = k === 0 ? "this-week" : "last-week";
++    return {
++      status,
++      level: r2(b.level),
++      breakoutWeekOf: weekOf(s.bars[b.j]),
++      baseWeeks: b.baseWeeks,
++      baseLow: r2(b.baseLow),
++      depthPct: r2(b.depthPct),
++      touches: b.touches,
++      volMult: r2(b.volMult),
++      extensionPct: r2(extensionPct),
++      overheadHigh: r2(overhead),
++      roomToOverheadPct: r2(pct(overhead, s.c[i])),
++      ma30: r2(s.ma[i]),
++      maSlopePct: r2(maSlopePct(s, i)),
++      rs: r2(s.rsAt(i)),
++      stop: r2(b.baseLow),
++    };
++  }
++  return null;
++}
++
++// ---------------------------------------------------------------- Type 2
++
++function athBreakoutAt(s, j) {
++  const ap = CS.ath;
++  if (j < ap.minHistoryWeeks || s.ma[j] == null) return null;
++  const { value: level, index: levelIdx } = maxIn(s.h, j - ap.lookbackWeeks, j - 1);
++  if (levelIdx < 0 || j - levelIdx < ap.minWeeksSinceHigh) return null;
++  if (!(s.c[j] > level && s.c[j - 1] <= level)) return null;
++  const va = s.volAvg[j];
++  const volMult = va ? s.v[j] / va : null;
++  if (volMult == null || volMult < ap.minVolMult) return null;
++  const slope = maSlopePct(s, j);
++  if (s.c[j] <= s.ma[j] || slope == null || slope <= 0) return null;
++  return { j, level, levelIdx, weeksSinceHigh: j - levelIdx, volMult };
++}
++
++export function analyzeAthBreakout(s) {
++  const i = s.bars.length - 1;
++  for (let k = 0; k < CS.ath.freshWeeks; k++) {
++    const b = athBreakoutAt(s, i - k);
++    if (!b) continue;
++    for (let m = b.j; m <= i; m++) if (s.c[m] <= b.level) return null;
++    const extensionPct = pct(s.c[i], b.level);
++    if (extensionPct > CS.ath.maxExtensionPct) return null;
++    // Lowest low between the old high and the breakout — the base under it.
++    const baseLow = minIn(s.l, b.levelIdx, b.j - 1);
++    return {
++      status: k === 0 ? "this-week" : "last-week",
++      level: r2(b.level),
++      levelWeekOf: weekOf(s.bars[b.levelIdx]),
++      weeksSinceHigh: b.weeksSinceHigh,
++      breakoutWeekOf: weekOf(s.bars[b.j]),
++      volMult: r2(b.volMult),
++      extensionPct: r2(extensionPct),
++      baseLow: r2(baseLow),
++      baseDepthPct: r2(((b.level - baseLow) / b.level) * 100),
++      fullHistory: s.bars.length - 1 - CS.ath.lookbackWeeks < 0, // fewer weeks than the lookback → it's a high of all the data
++      ma30: r2(s.ma[i]),
++      maSlopePct: r2(maSlopePct(s, i)),
++      rs: r2(s.rsAt(i)),
++      stop: r2(Math.max(s.ma[i] ?? 0, b.level * 0.92)), // back under the MA / 8% under the old high
++    };
++  }
++  return null;
++}
++
++// ---------------------------------------------------------------- Type 3
++
++export function analyzeBreakoutRetest(s) {
++  const rp = CS.retest;
++  const i = s.bars.length - 1;
++  const slopeNow = maSlopePct(s, i);
++  if (s.ma[i] == null || slopeNow == null || slopeNow <= 0) return null;
++
++  // Most recent qualifying breakout in the window.
++  let br = null;
++  for (let j = i - rp.minWeeksSinceBreakout; j >= i - rp.maxWeeksSinceBreakout && j > 0; j--) {
++    const a = athBreakoutAt(s, j);
++    if (a) { br = { j, level: a.level, kind: "ath" }; break; }
++    const b = baseBreakoutAt(s, j);
++    if (b) { br = { j, level: b.level, kind: "base" }; break; }
++  }
++  if (!br) return null;
++  const L = br.level;
++
++  const { value: peak, index: peakIdx } = maxIn(s.h, br.j, i - 1);
++  const runUpPct = pct(peak, L);
++  if (runUpPct < rp.minRunUpPct) return null;
++  if (minIn(s.c, br.j + 1, i) < L * (1 - rp.maxCloseBelowPct / 100)) return null; // level failed
++
++  // The pullback low: recent, deep enough, and in the zone.
++  let lowIdx = -1;
++  for (let k = peakIdx + 1; k <= i; k++) if (lowIdx < 0 || s.l[k] < s.l[lowIdx]) lowIdx = k;
++  if (lowIdx < 0 || i - lowIdx >= rp.touchWeeks) return null;
++  const pbLow = s.l[lowIdx];
++  const pullbackPct = -pct(pbLow, peak);
++  if (pullbackPct < rp.minPullbackPct) return null;
++  const maAtLow = s.ma[lowIdx];
++  const nearLevel = pbLow <= L * (1 + rp.zoneTolPct / 100);
++  const nearMa = maAtLow != null && pbLow <= maAtLow * (1 + rp.zoneTolPct / 100);
++  if (!nearLevel && !nearMa) return null;
++
++  const close = s.c[i];
++  if (close < s.ma[i] * 0.98) return null;
++  if (close < L * (1 - rp.maxCloseBelowPct / 100)) return null;
++  if (close > Math.max(L, s.ma[i]) * (1 + rp.maxAboveZonePct / 100)) return null;
++
++  const runVol = avgIn(s.v, br.j, peakIdx);
++  const pbVol = avgIn(s.v, peakIdx + 1, Math.max(peakIdx + 1, i - 1));
++  const pullbackVolRatio = runVol > 0 && pbVol > 0 ? pbVol / runVol : null;
++
++  const range = s.h[i] - s.l[i];
++  const closeLoc = range > 0 ? (close - s.l[i]) / range : 0.5;
++  const bullish = close > s.o[i] && closeLoc >= 0.5;
++  const status = bullish && close > s.h[i - 1] ? "triggered" : bullish ? "bouncing" : "in-zone";
++
++  return {
++    status,
++    level: r2(L),
++    breakoutKind: br.kind,
++    breakoutWeekOf: weekOf(s.bars[br.j]),
++    weeksSinceBreakout: i - br.j,
++    peak: r2(peak),
++    peakWeekOf: weekOf(s.bars[peakIdx]),
++    runUpPct: r2(runUpPct),
++    pullbackLow: r2(pbLow),
++    pullbackLowWeekOf: weekOf(s.bars[lowIdx]),
++    pullbackPct: r2(pullbackPct),
++    support: nearLevel && nearMa ? "level + 30W MA" : nearLevel ? "breakout level" : "30-week MA",
++    distToLevelPct: r2(pct(close, L)),
++    distToMaPct: r2(pct(close, s.ma[i])),
++    pullbackVolRatio: r2(pullbackVolRatio),
++    ma30: r2(s.ma[i]),
++    maSlopePct: r2(slopeNow),
++    rs: r2(s.rsAt(i)),
++    stop: r2(Math.min(pbLow, L * (1 - rp.maxCloseBelowPct / 100))),
++  };
++}
++
++export const CHART_SETUP_SCREENS = ["base-breakout", "ath-breakout", "breakout-retest"];
++// Screens that share the setup columns in ScreenerTab (Range reversal has
++// its own runner — lib/rangeReversal.js — but the same row shape).
++export const SETUP_TAB_SCREENS = [...CHART_SETUP_SCREENS, "range-reversal"];
++
++export function analyzeChartSetup(screen, s) {
++  if (screen === "base-breakout") return analyzeBaseBreakout(s);
++  if (screen === "ath-breakout") return analyzeAthBreakout(s);
++  if (screen === "breakout-retest") return analyzeBreakoutRetest(s);
++  return null;
++}
+diff -ruN a/lib/rangeReversal.js b/lib/rangeReversal.js
+--- a/lib/rangeReversal.js	1970-01-01 05:30:00.000000000 +0530
++++ b/lib/rangeReversal.js	2026-12-20 14:09:50.205718170 +0530
+@@ -0,0 +1,233 @@
++// Range reversal — a bounce off the floor of a long sideways range,
++// confirmed on BOTH the monthly and the weekly chart. Modelled on Archean
++// Chemical (ACI), Dec 2026: a ~4-year range of roughly ₹415–835, price back
++// at the floor, then a +28% month on twice the usual volume and a weekly
++// close back above the 30-week MA.
++//
++// MONTHLY — the range and the reversal
++//   Range      the longest stretch of 24–60 months (before the last 3) whose
++//              depth, top to bottom, is 25–65%. Support = its lowest low,
++//              resistance = its highest high.
++//   Tested     support touched at least twice (a monthly low within 8% of
++//              it, 3+ months apart) and resistance at least twice (a monthly
++//              high within 8% under it) — a real range, not a one-off spike.
++//   Back at    the lowest low of the last 3 months is within 8% above
++//   the floor  support, or undercut it by no more than 12% (a spring).
++//   Reversal   this month (or last month, still holding) is a green candle
++//              closing in the top 40% of its range, at least 10% off the
++//              recent low, on volume at least 1.3× the 12-month average
++//              (a month in progress is projected to 21 sessions).
++//   Room left  close still in the lower 60% of the range.
++//
++// WEEKLY — the confirmation
++//   The swing low of the last 8 weeks is in the same support zone; the
++//   close is 12%+ off it and above the 30-week MA, after at least one
++//   weekly close below the MA in those 8 weeks (a fresh reclaim); and one
++//   of the last 4 weeks traded 2×+ its 20-week average volume.
++//
++// Pure functions, no I/O. Monthly input: [...completed, current] from
++// buildMonthly in lib/monthlyBreakout.js ({ key, o, h, l, c, v, sessions? }).
++// Weekly input: dedupeWeekly'd bars ({ t, key, o, h, l, c, v }).
++
++export const RR = {
++  monthly: {
++    minRangeMonths: 24,
++    maxRangeMonths: 60,
++    recentMonths: 3, // the test + reversal, kept out of the range itself
++    minDepthPct: 25,
++    maxDepthPct: 65,
++    zonePct: 8, // "at support" = within 8% above it
++    maxUndercutPct: 12, // deeper than this is a breakdown, not a spring
++    minSupportTests: 2,
++    minResistanceTests: 2,
++    minBounceFromLowPct: 10,
++    minCloseLocation: 0.6, // close in the top 40% of the month's range
++    minVolRatio: 1.3, // vs the 12 completed months before it
++    maxRangePosition: 0.6, // close in the lower 60% of the range
++  },
++  weekly: {
++    maWeeks: 30,
++    volAvgWeeks: 20,
++    swingLowWeeks: 8,
++    minBounceFromLowPct: 12,
++    reclaimWeeks: 8, // a weekly close under the 30W MA within this window
++    volSpikeWeeks: 4,
++    minVolSpike: 2,
++  },
++  rsWeeks: 52,
++};
++
++export const RR_STATUS_INFO = {
++  spring: { name: "Spring", tone: "bullish", rank: 1 },
++  bounce: { name: "Support bounce", tone: "bullish", rank: 2 },
++};
++
++const r2 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);
++const pct = (a, b) => (b ? (a / b - 1) * 100 : 0);
++
++function countTests(values, from, to, hit) {
++  let n = 0;
++  let last = -99;
++  for (let k = from; k <= to; k++) if (hit(values[k]) && k - last >= 3) { n++; last = k; }
++  return n;
++}
++
++/** Monthly half: the range, the test of its floor, and the reversal candle. */
++export function analyzeMonthlyRange(months) {
++  const p = RR.monthly;
++  if (!months || months.length < p.minRangeMonths + p.recentMonths + 1) return null;
++  const n = months.length - 1;
++  const end = n - p.recentMonths; // last month of the range
++
++  // Longest range ending at `end` that stays within the depth limit.
++  let best = null;
++  let hi = -Infinity;
++  let lo = Infinity;
++  for (let k = end; k >= 0 && end - k + 1 <= p.maxRangeMonths; k--) {
++    hi = Math.max(hi, months[k].h);
++    lo = Math.min(lo, months[k].l);
++    const depth = ((hi - lo) / hi) * 100;
++    if (depth > p.maxDepthPct) break;
++    if (end - k + 1 >= p.minRangeMonths && depth >= p.minDepthPct) best = { start: k, hi, lo, depth };
++  }
++  if (!best) return null;
++  const { start, hi: resistance, lo: support } = best;
++
++  const supportTests = countTests(months.map((m) => m.l), start, end, (l) => l <= support * (1 + p.zonePct / 100));
++  const resistanceTests = countTests(months.map((m) => m.h), start, end, (h) => h >= resistance * (1 - p.zonePct / 100));
++  if (supportTests < p.minSupportTests || resistanceTests < p.minResistanceTests) return null;
++
++  // Back at the floor in the last few months.
++  let testIdx = end + 1;
++  for (let k = end + 1; k <= n; k++) if (months[k].l < months[testIdx].l) testIdx = k;
++  const testLow = months[testIdx].l;
++  if (testLow > support * (1 + p.zonePct / 100)) return null;
++  if (testLow < support * (1 - p.maxUndercutPct / 100)) return null;
++  // Nothing in the recent months may have broken the top of the range.
++  for (let k = end + 1; k <= n; k++) if (months[k].c > resistance) return null;
++
++  const cur = months[n];
++  const volRatioAt = (idx) => {
++    const prior = months.slice(Math.max(0, idx - 12), idx).map((m) => m.v).filter((v) => v > 0);
++    if (!prior.length) return null;
++    const avg = prior.reduce((a, b) => a + b, 0) / prior.length;
++    const vol = idx === n && cur.sessions ? (cur.v / Math.max(1, cur.sessions)) * 21 : months[idx].v;
++    return avg ? vol / avg : null;
++  };
++
++  // Reversal month: this month, or last month if price is still holding it.
++  for (const idx of [n, n - 1]) {
++    if (idx < testIdx) continue;
++    const m = months[idx];
++    const range = m.h - m.l;
++    const loc = range > 0 ? (m.c - m.l) / range : 0;
++    if (!(m.c > m.o) || loc < p.minCloseLocation) continue;
++    if (pct(m.c, testLow) < p.minBounceFromLowPct) continue;
++    const volRatio = volRatioAt(idx);
++    if (volRatio == null || volRatio < p.minVolRatio) continue;
++    if (idx === n - 1 && cur.c < m.c * 0.95) continue; // gave last month back
++    const position = (cur.c - support) / (resistance - support);
++    if (position > p.maxRangePosition) return null;
++    return {
++      support: r2(support),
++      resistance: r2(resistance),
++      mid: r2((support + resistance) / 2),
++      rangeMonths: end - start + 1,
++      rangeStart: months[start].key,
++      depthPct: r2(best.depth),
++      supportTests,
++      resistanceTests,
++      testLow: r2(testLow),
++      testMonth: months[testIdx].key,
++      spring: testLow < support,
++      undercutPct: r2(testLow < support ? -pct(testLow, support) : 0),
++      reversalMonth: m.key,
++      reversalInProgress: idx === n,
++      monthBounceFromLowPct: r2(pct(cur.c, testLow)),
++      monthVolRatio: r2(volRatio),
++      rangePositionPct: r2(position * 100),
++      upsideToMidPct: r2(pct((support + resistance) / 2, cur.c)),
++      upsideToTopPct: r2(pct(resistance, cur.c)),
++    };
++  }
++  return null;
++}
++
++/** Weekly half: the same low, a fresh 30-week MA reclaim, and a volume spike. */
++export function analyzeWeeklyReversal(bars, support, benchByKey) {
++  const p = RR.weekly;
++  if (!bars || bars.length < p.maWeeks + p.reclaimWeeks + 1) return null;
++  const n = bars.length - 1;
++  const c = bars.map((b) => b.c);
++  const ma = (i) => {
++    if (i < p.maWeeks - 1) return null;
++    let s = 0;
++    for (let k = i - p.maWeeks + 1; k <= i; k++) s += c[k];
++    return s / p.maWeeks;
++  };
++
++  let lowIdx = n - p.swingLowWeeks + 1;
++  for (let k = lowIdx; k <= n; k++) if (bars[k].l < bars[lowIdx].l) lowIdx = k;
++  const swingLow = bars[lowIdx].l;
++  // support = null runs the weekly checks alone (the route's cheap first pass).
++  const zone = RR.monthly.zonePct;
++  if (support != null && (swingLow > support * (1 + zone / 100) || swingLow < support * (1 - RR.monthly.maxUndercutPct / 100))) return null;
++
++  const bounce = pct(c[n], swingLow);
++  if (bounce < p.minBounceFromLowPct) return null;
++
++  const maNow = ma(n);
++  if (maNow == null || c[n] <= maNow) return null;
++  let reclaimedFrom = null;
++  for (let k = n - 1; k >= n - p.reclaimWeeks; k--) {
++    const m = ma(k);
++    if (m != null && c[k] < m) { reclaimedFrom = k; break; }
++  }
++  if (reclaimedFrom == null) return null; // already above it for 8+ weeks — not a fresh reclaim
++
++  let spike = 0;
++  let spikeIdx = -1;
++  for (let k = n - p.volSpikeWeeks + 1; k <= n; k++) {
++    const prior = bars.slice(Math.max(0, k - p.volAvgWeeks), k).map((b) => b.v ?? 0);
++    const avg = prior.reduce((a, b) => a + b, 0) / Math.max(1, prior.length);
++    const r = avg ? (bars[k].v ?? 0) / avg : 0;
++    if (r > spike) { spike = r; spikeIdx = k; }
++  }
++  if (spike < p.minVolSpike) return null;
++
++  const maPrev = ma(n - 4);
++  let rs = null;
++  if (benchByKey && n - RR.rsWeeks >= 0) {
++    const a = benchByKey.get(bars[n].key);
++    const b = benchByKey.get(bars[n - RR.rsWeeks].key);
++    if (a && b && c[n - RR.rsWeeks] > 0) rs = c[n] / c[n - RR.rsWeeks] / (a / b) - 1;
++  }
++  const weekOf = (bar) => new Date(bar.t * 1000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
++
++  return {
++    swingLow: r2(swingLow),
++    swingLowWeekOf: weekOf(bars[lowIdx]),
++    weekBounceFromLowPct: r2(bounce),
++    ma30: r2(maNow),
++    ma30SlopePct: r2(maPrev ? pct(maNow, maPrev) : null),
++    aboveMaPct: r2(pct(c[n], maNow)),
++    weeksSinceReclaim: n - reclaimedFrom - 1, // 0 = reclaimed this week
++    volSpike: r2(spike),
++    volSpikeWeekOf: weekOf(bars[spikeIdx]),
++    rs: r2(rs),
++  };
++}
++
++export function analyzeRangeReversal({ months, weekly, benchByKey }) {
++  const m = analyzeMonthlyRange(months);
++  if (!m) return null;
++  const w = analyzeWeeklyReversal(weekly, m.support, benchByKey);
++  if (!w) return null;
++  const status = m.spring ? "spring" : "bounce";
++  return {
++    ...m,
++    ...w,
++    status,
++    stop: r2(Math.min(m.testLow, w.swingLow) * 0.98),
++  };
++}
+diff -ruN a/lib/screens.js b/lib/screens.js
+--- a/lib/screens.js	2026-12-20 14:09:50.210996853 +0530
++++ b/lib/screens.js	2026-12-20 14:09:50.212257637 +0530
+@@ -158,6 +158,75 @@
+       "Scanned across the same ~500-stock NSE universe as Stage 2",
+     ],
+   },
++  "base-breakout": {
++    label: "Base breakout",
++    description:
++      "Weekly close out of a long sideways base on heavy volume, with the 30-week MA flat or rising — an older, higher high still overhead.",
++    conditions: [
++      "Base: the longest stretch of 20–80 weeks before the breakout whose depth (ceiling to lowest low) stays within 40%",
++      "Ceiling: the highest weekly CLOSE in the base, so a stray wick doesn't move it. It must have been tested at least twice — a weekly high within 4% under it, at least 3 weeks apart",
++      "Breakout: this week's (or last week's) close is above the ceiling and the week before closed below it; no weekly close back under it since",
++      "Volume: the breakout week at least 1.5× the average of the 20 weeks before it",
++      "30-week MA: close above it, and the MA flat or rising (down no more than 1% over 4 weeks)",
++      "Overhead: price still at least 3% under the highest high of the last 3 years — when it isn't, the stock belongs to the ATH breakout tab instead",
++      "Not extended: no more than 20% above the ceiling",
++      "Stop = the base low. RS is vs the NIFTY 500 over 52 weeks, same as Personal learning (shown, not filtered)",
++      "The current week's candle is provisional until Friday's close",
++      "Scanned across the same ~500-stock universe as Stage 2",
++    ],
++  },
++  "ath-breakout": {
++    label: "ATH breakout",
++    description:
++      "Weekly close above a multi-year high that has stood for at least six months, on twice the usual volume, with a rising 30-week MA.",
++    conditions: [
++      "Old high: the highest weekly HIGH of the last 156 weeks (3 years; needs at least 2 years of history). With less than 3 years of data it is the high of the stock's whole history",
++      "That high was set at least 26 weeks before the breakout — a level the market sold into for months",
++      "Breakout: this week's (or last week's) close is above the old high and the week before closed at or below it; no weekly close back under it since",
++      "Volume: the breakout week at least 2× the average of the 20 weeks before it",
++      "30-week MA: close above it and the MA rising",
++      "Not extended: no more than 20% above the old high",
++      "Stop = the higher of the 30-week MA and 8% under the old high",
++      "The current week's candle is provisional until Friday's close",
++      "Scanned across the same ~500-stock universe as Stage 2",
++    ],
++  },
++  "breakout-retest": {
++    label: "Breakout retest",
++    description:
++      "A base or ATH breakout from 6–40 weeks ago that ran 20%+ and has now pulled back into the old breakout level or the rising 30-week MA on lighter volume.",
++    conditions: [
++      "Breakout: the most recent week, 6–40 weeks ago, that met the Base breakout or ATH breakout rules on that week (volume and MA included). Its level is the one being retested",
++      "Run-up: the high after the breakout is at least 20% above that level",
++      "Pullback: at least 15% off that high, with the pullback low made in the last 3 weeks",
++      "Zone: the pullback low within 5% above the breakout level or the 30-week MA",
++      "Level held: no weekly close more than 5% under the breakout level since the breakout",
++      "30-week MA rising, and this week's close no more than 2% under it and no more than 8% above the higher of the level and the MA",
++      "Status: Triggered = a green week closing in the top half of its range and above last week's high. Bouncing = green, top half, not yet above last week's high. In zone = sitting on support",
++      "PB vol = average pullback volume ÷ average run-up volume — under 1 means sellers are drying up (shown, not filtered)",
++      "Stop = the lower of the pullback low and 5% under the level",
++      "Scanned across the same ~500-stock universe as Stage 2",
++    ],
++  },
++  "range-reversal": {
++    label: "Range reversal",
++    description:
++      "A bounce off the floor of a multi-year sideways range, confirmed on both charts: a strong high-volume month off support, and a weekly close back above the 30-week MA.",
++    conditions: [
++      "MONTHLY — Range: the longest stretch of 24–60 months (before the last 3) that is 25–65% deep, top to bottom. Support = its lowest low, resistance = its highest high",
++      "MONTHLY — A real range: support touched at least twice (a monthly low within 8% of it) and resistance at least twice (a monthly high within 8% under it), touches 3+ months apart",
++      "MONTHLY — Back at the floor: the lowest low of the last 3 months is within 8% above support, or under it by no more than 12% (a Spring). No monthly close above resistance in that time",
++      "MONTHLY — Reversal: this month (or last month, if price is still holding it) is a green candle closing in the top 40% of its range, at least 10% off that low, on volume at least 1.3× the 12-month average (a month in progress is projected to 21 sessions)",
++      "MONTHLY — Room left: the close is still in the lower 60% of the range",
++      "WEEKLY — The swing low of the last 8 weeks is in the same support zone, and the close is at least 12% off it",
++      "WEEKLY — Close above the 30-week MA after at least one weekly close under it in the last 8 weeks (a fresh reclaim; the MA may still be falling)",
++      "WEEKLY — One of the last 4 weeks traded at least 2× its 20-week average volume",
++      "Status: Spring = the low undercut support before reversing; Support bounce = it held. Stop = 2% under the lower of the monthly and weekly lows",
++      "Targets shown: the range midpoint and the range top. RS vs the NIFTY 500 over 52 weeks is shown, not filtered",
++      "The current week's and month's candles are provisional until they close",
++      "Scanned across the same ~500-stock universe as Stage 2",
++    ],
++  },
+   "personal-learning": {
+     label: "Personal learning",
+     description: "Weekly RSI above 50, above the 30-week MA, outperforming the NIFTY 500 — with any bullish weekly candlestick pattern flagged.",
+@@ -204,6 +273,10 @@
+   "wyckoff",
+   "weinstein",
+   "trendline-breakout",
++  "base-breakout",
++  "ath-breakout",
++  "breakout-retest",
++  "range-reversal",
+   "personal-learning",
+   "ipo-base",
+   "pocket-pivot",
+@@ -218,7 +291,7 @@
+ // The Screeners tab's front row. Everything else in SCREEN_ORDER still
+ // runs (Confluence, the Delivery tab's membership column) but lives under
+ // Screeners → Archive.
+-export const MAIN_SCREEN_IDS = ["trendline-breakout", "monthly-breakout", "personal-learning", "ipo-base", "pocket-pivot", "shakeout"];
++export const MAIN_SCREEN_IDS = ["base-breakout", "ath-breakout", "breakout-retest", "range-reversal", "trendline-breakout", "monthly-breakout", "personal-learning", "ipo-base", "pocket-pivot", "shakeout"];
+ export const ARCHIVE_SCREEN_IDS = SCREEN_ORDER.filter((id) => !MAIN_SCREEN_IDS.includes(id));
+ 
+ // Everything shown in the Screeners sub-nav that is powered by the

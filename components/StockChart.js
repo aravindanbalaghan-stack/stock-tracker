@@ -34,6 +34,10 @@ const DEFAULT_ON = { ma: true, volume: true, signals: true, events: true, trades
 // Short codes for screener markers; the full name is in the legend/tooltip.
 const SCREEN_CODE = {
   "trendline-breakout": "TL",
+  "base-breakout": "BB",
+  "ath-breakout": "ATH",
+  "breakout-retest": "RT",
+  "range-reversal": "RR",
   "monthly-breakout": "MB",
   "personal-learning": "PL",
   "ipo-base": "IPO",
