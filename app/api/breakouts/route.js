@@ -1,23 +1,23 @@
-import { getRecentBhavcopies } from "@/lib/nseBhavcopy";
-import { computeMetrics } from "@/lib/deliveryMetrics";
+import { loadPanel, liquidityRank } from "@/lib/marketPanel";
+import { panelMeta } from "@/lib/panelResponse";
 import { fetchWma30Batch } from "@/lib/wma";
 import { fetchDebutBatch, withDebut } from "@/lib/debut";
 import { serveCached } from "@/lib/precompute";
 import { createRsRanker, RS_SHORT_SESSIONS, RS_LONG_SESSIONS } from "@/lib/relativeStrength";
-import { fetchNifty500FromArchive, fetchNifty500Closes, topByTurnover } from "@/lib/nifty500";
+import { fetchNifty500FromArchive, fetchNifty500Closes, fetchEtfSymbols } from "@/lib/nifty500";
+import { REFINED, HISTORY_NEEDED, mostTraded, position, passesRefined } from "@/lib/breakoutRefine";
 
-// Same bhavcopy data source as the Delivery tab — no market-cap lookup
-// involved here, so this route never touches the (flakier) NSE session
-// endpoint and stays fast and reliable.
+// Runs on the shared market panel (lib/marketPanel.js): the price history the
+// breadth and rotation views already keep in Redis. Reading that is lighter
+// than re-parsing months of NSE files, and it reaches back far enough for a
+// 1-year high.
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const BREAKOUT_DAYS = 10; // show one section per trading day, most recent first
-const VOLUME_LOOKBACK = 31; // 1 "as of" day + 30 trailing days for that day's volume average —
-// same window size Delivery Leaders uses, just recomputed fresh for each of the 10 days below.
-// Total history needed: enough trailing days for the OLDEST of the 10 sections to still get its
-// 3-month return (the longest lookback here) behind it.
-const TOTAL_DAYS_NEEDED = Math.max(VOLUME_LOOKBACK, RS_LONG_SESSIONS + 1) + BREAKOUT_DAYS - 1;
+// Enough trailing days for the OLDEST of the 10 sections to have a 1-year high.
+const SESSIONS = HISTORY_NEEDED + BREAKOUT_DAYS;
+const VOLUME_AVG_DAYS = 30; // the sessions BEFORE the breakout day
 
 // Delivery is judged against the stock's OWN recent norm, not a fixed 70%.
 // Heavily traded names (F&O stocks especially) carry a lot of intraday volume,
@@ -29,101 +29,109 @@ const CHANGE_PCT_MIN = 1; // % above previous close
 const VOLUME_RATIO_MIN = 2; // x of that day's 30-day average volume
 const WMA_CONCURRENCY = 8;
 
-/** Average delivery % over the sessions in `prior`, or null if too few. */
-function averageDelivery(symbol, prior) {
-  const vals = prior.map((d) => d.bySymbol.get(symbol)?.deliveryPct).filter((v) => v != null);
-  return vals.length >= DELIVERY_AVG_MIN_DAYS ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+const r2 = (n) => (n == null || !Number.isFinite(n) ? null : Math.round(n * 100) / 100);
+
+/** Mean of the traded sessions in the `n` before t, or null if under `min`. */
+function averageBefore(arr, t, n, min = 1) {
+  let sum = 0;
+  let k = 0;
+  for (let u = Math.max(0, t - n); u < t; u++) {
+    if (!(arr[u] > 0)) continue;
+    sum += arr[u];
+    k++;
+  }
+  return k >= min ? sum / k : null;
 }
 
-const r2 = (n) => Math.round(n * 100) / 100;
+/** Every stock that cleared the price, volume and delivery filters at session t. */
+function matchesAt(panel, t) {
+  const rows = [];
+  panel.symbols.forEach((symbol, i) => {
+    const close = panel.c[i][t];
+    const prev = panel.p[i][t];
+    const volume = panel.v[i][t];
+    // NSE gives no delivery figure for trade-to-trade (BE) stocks, so they drop out here.
+    const deliveryPct = panel.d[i][t];
+    if (!(close > 0 && prev > 0 && volume > 0 && deliveryPct > 0)) return;
+    const changePercent = r2((close / prev - 1) * 100);
+    if (!(changePercent > CHANGE_PCT_MIN)) return;
+    const avgVolume = averageBefore(panel.v[i], t, VOLUME_AVG_DAYS);
+    const volumeRatio = avgVolume ? r2(volume / avgVolume) : null;
+    if (volumeRatio == null || volumeRatio < VOLUME_RATIO_MIN) return;
+    const avg = averageBefore(panel.d[i], t, DELIVERY_AVG_DAYS, DELIVERY_AVG_MIN_DAYS);
+    if (avg == null || !(deliveryPct > avg)) return;
+    rows.push({
+      symbol,
+      i,
+      close: r2(close),
+      changePercent,
+      deliveryPct,
+      volume: Math.round(volume),
+      volumeRatio,
+      avgDelivery10: r2(avg),
+      deliveryRatio: r2(deliveryPct / avg),
+    });
+  });
+  return rows.sort((a, b) => b.volumeRatio - a.volumeRatio);
+}
 
 async function compute() {
   try {
-    // ~73 trading days, plus margin for a holiday-heavy stretch.
-    const days = await getRecentBhavcopies(TOTAL_DAYS_NEEDED, 130);
-    if (days.length < 2) {
+    const panel = await loadPanel({ sessions: SESSIONS });
+    const { dates } = panel;
+    if (dates.length < DELIVERY_AVG_MIN_DAYS + 1) {
       return Response.json(
         { error: "Not enough trading-day data available from NSE yet" },
         { status: 503 }
       );
     }
 
-    const daysToShow = Math.min(BREAKOUT_DAYS, days.length);
+    // Walk backward from the most recent trading day, judging each one only
+    // on what was known at its own close.
     const sections = [];
-
-    // Walk backward from the most recent trading day. For each one, run
-    // the exact same per-symbol computation Delivery Leaders uses, but
-    // with "today" pinned to that day and its own trailing 30-day window
-    // for the volume average — i.e. re-deriving what the Breakouts screen
-    // would have shown if you'd loaded it on that day.
-    for (let offset = 0; offset < daysToShow; offset++) {
-      const idx = days.length - 1 - offset;
-      const windowStart = Math.max(0, idx - VOLUME_LOOKBACK + 1);
-      const window = days.slice(windowStart, idx + 1);
-      const dayInfo = days[idx];
-
-      const rows = [];
-      for (const symbol of dayInfo.bySymbol.keys()) {
-        const metrics = computeMetrics(symbol, window);
-        if (!metrics) continue;
-        const { deliveryPct, changePercent, volumeRatio } = metrics;
-        if (
-          deliveryPct != null &&
-          changePercent != null &&
-          changePercent > CHANGE_PCT_MIN &&
-          volumeRatio != null &&
-          volumeRatio >= VOLUME_RATIO_MIN
-        ) {
-          const avg = averageDelivery(symbol, days.slice(Math.max(0, idx - DELIVERY_AVG_DAYS), idx));
-          if (avg == null || !(deliveryPct > avg)) continue;
-          const { _volumeAboveAvg, ...rest } = metrics;
-          rows.push({ ...rest, avgDelivery10: r2(avg), deliveryRatio: r2(deliveryPct / avg) });
-        }
-      }
-
-      rows.sort((a, b) => (b.volumeRatio ?? 0) - (a.volumeRatio ?? 0));
-      sections.push({ date: dayInfo.date, idx, results: rows });
+    for (let t = dates.length - 1; t > 0 && sections.length < BREAKOUT_DAYS; t--) {
+      sections.push({ date: dates[t], t, results: matchesAt(panel, t) });
     }
 
-    // Relative strength, as of each section's own day. Every row keeps its
-    // rank; BreakoutsTab applies the top 10% / 20% cut (and counts repeats
-    // among the rows left), so switching the cut needs no new request.
-    const members = await fetchNifty500FromArchive();
-    const benchmark =
-      members ??
-      topByTurnover(
-        [...days[days.length - 1].bySymbol.keys()].map((symbol) => ({
-          symbol,
-          series: days.slice(-20).map((d) => d.bySymbol.get(symbol) ?? {}),
-        }))
-      );
-    const indexCloses = await fetchNifty500Closes(
-      sections
-        .flatMap(({ idx }) => [idx, idx - RS_SHORT_SESSIONS, idx - RS_LONG_SESSIONS])
-        .map((i) => days[i]?.date)
-        .filter(Boolean)
+    const [members, etfs, indexCloses] = await Promise.all([
+      fetchNifty500FromArchive(),
+      fetchEtfSymbols(),
+      fetchNifty500Closes(
+        sections
+          .flatMap(({ t }) => [t, t - RS_SHORT_SESSIONS, t - RS_LONG_SESSIONS])
+          .map((t) => dates[t])
+          .filter(Boolean)
+      ),
+    ]);
+    // Every row keeps its rank and its refined flag; BreakoutsTab applies
+    // whichever cut is selected, so switching needs no new request.
+    const rank = createRsRanker(
+      panel,
+      members ?? liquidityRank(panel).slice(0, 500).map((r) => r.symbol),
+      indexCloses
     );
-    const rank = createRsRanker(days, benchmark, indexCloses);
 
-    // 30WMA lookup, batched once across every unique symbol that appears
-    // in any section (a repeat offender only gets fetched once thanks to
-    // fetchWma30Batch's internal de-dupe).
-    const allSymbols = sections.flatMap((s) => s.results.map((r) => r.symbol));
     // Both lookups de-dupe internally, so a symbol appearing in several
     // day-sections is only fetched once.
+    const allSymbols = sections.flatMap((s) => s.results.map((r) => r.symbol));
     const [wmaMap, debutMap] = await Promise.all([
       fetchWma30Batch(allSymbols, { concurrency: WMA_CONCURRENCY }),
       fetchDebutBatch(allSymbols, { concurrency: WMA_CONCURRENCY }),
     ]);
 
     for (const section of sections) {
-      section.results = section.results.map((row) => {
-        const wma30 = wmaMap.get(row.symbol) ?? null;
+      const { t } = section;
+      const traded = mostTraded(panel, t, etfs);
+      section.results = section.results.map(({ i, ...row }) => {
+        const pos = position(panel, i, t);
         return withDebut(
           {
             ...row,
-            ...rank(row.symbol, section.idx),
-            wma30: wma30 != null ? r2(wma30) : null,
+            ...rank(row.symbol, t),
+            fromHigh: r2(pos.fromHigh),
+            vs50: r2(pos.vs50),
+            refined: passesRefined({ changePercent: row.changePercent, ...pos }, traded.has(row.symbol)),
+            wma30: r2(wmaMap.get(row.symbol)),
           },
           debutMap.get(row.symbol)
         );
@@ -131,14 +139,14 @@ async function compute() {
     }
 
     return Response.json({
-      asOf: days[days.length - 1].date,
+      ...panelMeta(panel), // asOf, and a note while the price history is still filling
       sections: sections.map(({ date, results }) => ({ date, results })),
-      tradingDaysUsed: days.length,
       rsBenchmark: members ? "NIFTY 500" : "500 most traded stocks (NSE's NIFTY 500 list was unreachable)",
       criteria: {
         deliveryAvgDays: DELIVERY_AVG_DAYS,
         changePctMin: CHANGE_PCT_MIN,
         volumeRatioMin: VOLUME_RATIO_MIN,
+        refined: REFINED,
       },
     });
   } catch (err) {
@@ -152,5 +160,5 @@ async function compute() {
 // Computed once per trading session, then served from the cache like the other
 // tabs. `fresh`: never served a session behind — it rebuilds instead.
 export async function GET(request) {
-  return serveCached(request, { name: "breakouts-rs", vary: [], cacheable: () => true, fresh: true }, compute);
+  return serveCached(request, { name: "breakouts-refined", vary: [], cacheable: () => true, fresh: true }, compute);
 }

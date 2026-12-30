@@ -11,6 +11,7 @@ import SymbolLink from "@/components/SymbolLink";
 import { fmt, fmtVolume } from "@/lib/format";
 import TableFrame from "@/components/ui/TableFrame";
 import { usePersistentState } from "@/lib/usePersistentState";
+import { REFINED } from "@/lib/breakoutRefine";
 
 // Relative strength cut: the lowest rsRank (0–99, see lib/relativeStrength.js)
 // each choice lets through. "all" also shows stocks too new to be ranked.
@@ -20,12 +21,19 @@ const RS_CUTS = [
   { id: "all", label: "All", min: null },
 ];
 
-function RsToggle({ value, onChange }) {
+// Refined = the four extra rules in lib/breakoutRefine.js, on top of the
+// price, volume and delivery filters every row already passed.
+const VIEWS = [
+  { id: "refined", label: "Refined" },
+  { id: "all", label: "All matches" },
+];
+
+function Toggle({ label, options, value, onChange }) {
   return (
     <div className="flex items-center gap-2">
-      <span className="text-xs" style={{ color: "var(--text-muted)" }}>Relative strength</span>
+      <span className="text-xs" style={{ color: "var(--text-muted)" }}>{label}</span>
       <div className="inline-flex rounded-md border overflow-hidden" style={{ borderColor: "var(--border)" }}>
-        {RS_CUTS.map((c) => (
+        {options.map((c) => (
           <button
             key={c.id}
             type="button"
@@ -83,12 +91,12 @@ function sectionLabel(dateStr) {
   return d.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short", year: "numeric" });
 }
 
-function SectionTable({ rows, sort, onSort, onAddToWatchlist, watchlistSymbols, totalSections, hiddenByRs }) {
+function SectionTable({ rows, sort, onSort, onAddToWatchlist, watchlistSymbols, totalSections, hidden, refined }) {
   if (rows.length === 0) {
     return (
       <div className="rounded-[var(--radius)] border py-8 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--text-muted)" }}>
-        {hiddenByRs > 0
-          ? `${hiddenByRs} stock${hiddenByRs === 1 ? "" : "s"} broke out this day, but none with this relative strength.`
+        {hidden > 0
+          ? `${hidden} stock${hidden === 1 ? "" : "s"} matched this day, but none passed ${refined ? "the refined rules" : "this relative strength cut"}.`
           : "No stocks cleared the price, volume and delivery filters this day."}
       </div>
     );
@@ -104,6 +112,8 @@ function SectionTable({ rows, sort, onSort, onAddToWatchlist, watchlistSymbols, 
             <SortableTh label="Chg %" sortKey="changePercent" sort={sort} onSort={onSort} />
             <SortableTh label="Deliv. %" sortKey="deliveryPct" sort={sort} onSort={onSort} />
             <SortableTh label="vs 10d avg" sortKey="deliveryRatio" sort={sort} onSort={onSort} title="Delivery % that day ÷ the stock's own average delivery % over the 10 sessions before it" />
+            <SortableTh label="From 1Y high" sortKey="fromHigh" sort={sort} onSort={onSort} title="Close against the highest price of the 250 sessions before it. Above 0% = a new 1-year high" />
+            <SortableTh label="vs 50-day" sortKey="vs50" sort={sort} onSort={onSort} title="Close against the stock's own 50-day average price" />
             <SortableTh label="RS rank" sortKey="rsRank" sort={sort} onSort={onSort} title="Share of NIFTY 500 stocks this one beat on 1-month and 3-month return, weighted equally. 80+ = top 20%, 90+ = top 10%" />
             <SortableTh label="1M vs N500" sortKey="rs1m" sort={sort} onSort={onSort} title="1-month return minus the NIFTY 500's" />
             <SortableTh label="3M vs N500" sortKey="rs3m" sort={sort} onSort={onSort} title="3-month return minus the NIFTY 500's" />
@@ -150,6 +160,8 @@ function SectionTable({ rows, sort, onSort, onAddToWatchlist, watchlistSymbols, 
                 <td className="py-2.5 px-2 text-right font-mono text-xs" style={{ color: "var(--accent)" }} title={r.avgDelivery10 == null ? undefined : `10-day average: ${fmt(r.avgDelivery10)}%`}>
                   {r.deliveryRatio == null ? "—" : `${r.deliveryRatio.toFixed(2)}×`}
                 </td>
+                <td className="py-2.5 px-2 text-right font-mono text-xs"><Signed value={r.fromHigh} /></td>
+                <td className="py-2.5 px-2 text-right font-mono text-xs"><Signed value={r.vs50} /></td>
                 <td className="py-2.5 px-2 text-right font-mono text-sm" style={{ color: (r.rsRank ?? 0) >= 90 ? "var(--tier-high)" : "var(--text)" }} title={r.rsRank == null ? "Not ranked — needs 3 months of trading history" : undefined}>
                   {r.rsRank ?? "—"}
                 </td>
@@ -184,7 +196,8 @@ function SectionTable({ rows, sort, onSort, onAddToWatchlist, watchlistSymbols, 
 export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
-  const [rsCut, setRsCut] = usePersistentState("breakouts.rsCut", "top20");
+  const [rsCut, setRsCut] = usePersistentState("breakouts.rs", "all");
+  const [view, setView] = usePersistentState("breakouts.view", "refined");
 
   useEffect(() => {
     let cancelled = false;
@@ -211,14 +224,14 @@ export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
   const sections = useMemo(() => {
     const min = RS_CUTS.find((c) => c.id === rsCut)?.min ?? null;
     const kept = (data?.sections ?? []).map((s) => {
-      const results = min == null ? s.results : s.results.filter((r) => r.rsRank != null && r.rsRank >= min);
-      return { date: s.date, results, hiddenByRs: s.results.length - results.length };
+      const results = s.results.filter((r) => (view !== "refined" || r.refined) && (min == null || (r.rsRank != null && r.rsRank >= min)));
+      return { date: s.date, results, hidden: s.results.length - results.length };
     });
-    // How many of the sections each stock appears in, after the cut.
+    // How many of the sections each stock appears in, after the filters.
     const counts = new Map();
     for (const s of kept) for (const r of s.results) counts.set(r.symbol, (counts.get(r.symbol) ?? 0) + 1);
     return kept.map((s) => ({ ...s, results: s.results.map((r) => ({ ...r, occurrences: counts.get(r.symbol) })) }));
-  }, [data, rsCut]);
+  }, [data, rsCut, view]);
   const allRows = useMemo(() => sections.flatMap((s) => s.results), [sections]);
   const { sort, onSort } = useSortableRows(allRows, "volumeRatio", "desc");
 
@@ -236,6 +249,8 @@ export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
     );
   }
 
+  const refine = data.criteria?.refined ?? REFINED;
+
   function sortRows(rows) {
     if (!sort.length) return rows;
     return [...rows].sort((a, b) => compareForSortMulti(a, b, sort));
@@ -243,7 +258,13 @@ export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
 
   return (
     <div>
-      <ScreenHeader title="Breakouts" meta={`Last ${sections.length} trading days`} actions={<RsToggle value={rsCut} onChange={setRsCut} />} />
+      <ScreenHeader title="Breakouts" meta={`Last ${sections.length} trading days`}>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Toggle label="Show" options={VIEWS} value={view} onChange={setView} />
+          <Toggle label="Relative strength" options={RS_CUTS} value={rsCut} onChange={setRsCut} />
+        </div>
+      </ScreenHeader>
+      {data.note && <p className="text-xs mb-3" style={{ color: "var(--tier-mid)" }}>{data.note}</p>}
       <p className="text-xs mb-4 flex items-center gap-3" style={{ color: "var(--text-faint)" }}>
         <span className="flex items-center gap-1.5">
           <span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ background: "var(--tier-mid-dim)", border: "1px solid var(--tier-mid)" }} />
@@ -260,7 +281,7 @@ export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
                 {sectionLabel(section.date)}
               </h3>
               <span className="text-xs" style={{ color: "var(--text-faint)" }}>{section.date}</span>
-              <span className="text-xs" style={{ color: "var(--text-faint)" }}>· {section.results.length} match{section.results.length === 1 ? "" : "es"}{section.hiddenByRs > 0 ? ` · ${section.hiddenByRs} hidden by relative strength` : ""}</span>
+              <span className="text-xs" style={{ color: "var(--text-faint)" }}>· {section.results.length} match{section.results.length === 1 ? "" : "es"}{section.hidden > 0 ? ` · ${section.hidden} more hidden by the filters above` : ""}</span>
             </div>
             <SectionTable
               rows={sortRows(section.results)}
@@ -269,7 +290,8 @@ export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
               onAddToWatchlist={onAddToWatchlist}
               watchlistSymbols={watchlistSymbols}
               totalSections={sections.length}
-              hiddenByRs={section.hiddenByRs}
+              hidden={section.hidden}
+              refined={view === "refined"}
             />
           </div>
         ))}
@@ -284,7 +306,12 @@ export default function BreakoutsTab({ onAddToWatchlist, watchlistSymbols }) {
           in F&amp;O names even when they are being bought. RS rank: how much of the{" "}
           {data.rsBenchmark ?? "NIFTY 500"} the stock beat on 1-month (21-session) and 3-month (63-session) return as
           of that day, weighted equally; 80+ is the top 20%, 90+ the top 10%. Stocks with under 3 months of trading
-          can&apos;t be ranked and show only under All. This is a same-day surge screen, not a confirmed signal.
+          can&apos;t be ranked and show only when Relative strength is set to All. Refined adds four rules: among the{" "}
+          {refine.maxTurnoverRank} most traded stocks (20-day average traded value, ETFs left out), within{" "}
+          {refine.maxBelowHighPct}% of the 1-year high, no more than {refine.maxAbove50Pct}% above the 50-day average, and
+          up no more than {refine.maxChangePct}% on the day. In a test on January 2025 to September 2026, 48% of Refined
+          stocks were higher 20 sessions later against 44% of all matches, and 20% against 30% had fallen more than 7%.
+          Stocks with under 200 sessions of history can&apos;t pass Refined. Prices are adjusted for splits and bonuses. This is a same-day surge screen, not a confirmed signal.
         </InfoNote>
       </div>
     </div>
